@@ -1,61 +1,88 @@
 <div align="center">
  <img src="./wisp-rs.svg" alt="wisp-rs logo" width="200" />
   <h1><strong>wisp-rs</strong></h1>
-  <p><strong>Wisp v1.2 for Cloudflare Workers</strong></p>
+  <p><strong>Wisp v1.2 (TCP) for Cloudflare Workers, in Rust</strong></p>
 </div>
 
 ---
 
-## Core Premise
-
-**wisp-rs** is a Rust implementation of the **Wisp-CF** profile—an adaptation of the [Wisp v1.2 protocol](https://github.com/MercuryWorkshop/wisp-protocol) (originally by `@ading2210`) engineered specifically to operate within the architectural and runtime constraints of **Cloudflare Workers** (you can view the full spec in [PROTOCOL.md](./PROTOCOL.md)).
-
-Because Cloudflare Workers enforce strict per-invocation limits (such as a maximum of 6 simultaneous outbound connections, subrequest caps, and no raw UDP sockets), standard Wisp servers fail under real-world concurrency. **wisp-rs** solves this by splitting traffic into smart execution lanes, transparently queueing excess connections instead of dropping them, and managing subrequest budgets gracefully.
+**wisp-rs** is a [Wisp v1.2](https://github.com/MercuryWorkshop/wisp-protocol) server (by `@ading2210`)
+that runs as a Cloudflare Worker. It carries many TCP streams over one `wss://` WebSocket, for clients such
+as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and `libcurl.js`. The wire profile, including
+every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 > [!WARNING]
-> This Project is Currently in a VERY early stage of development. our current objective is making this project phesable to use for small projects, and potentialy usable as a general use wips server with the right amount of optimization. We do understand the many chalanges ahed, shuch as sites blocking worker trafic, and are looking for solutions such as proxies to remedy this in the future. 
+> Early-stage project. Read **Limitations** before relying on it.
 
-### Architectural Adaptations Compared to Alternative Projects
-* **WSS-Only Inbound:** Accepts connections strictly over WebSocket over TLS (`wss://`).
-  
-* **Dual-Lane Routing:** 
-  * **HTTP Lane (Ports 80 & 443):** Intercepts plain HTTP `GET`/`HEAD` requests and serves them via native Worker `fetch()` calls to maximize throughput and conserve raw socket slots while using edge compute to make it significantly faster than its more traditional counterparts.
-  * **TCP Lane (All Other Ports & TLS Fallback):** Uses Cloudflare's `connect()` socket API to forward raw, opaque TCP bytes. Client-side TLS (such as `epoxy-tls` or `libcurl.js`) is passed through untouched without server-side termination.
-* **Smart Concurrency & Queueing:** Enforces Cloudflare's 6-connection ceiling per WebSocket session (defaulting to 4 HTTP fetch slots and 2 TCP socket slots with idle slot borrowing) backed by a round-robin bounded queue so concurrent streams don't starve or fail abruptly.
-* **No UDP:** UDP (`0x02`) is unsupported and rejected cleanly with `CLOSE 0x41`.
-* **Bounded Lifetimes & Budget Rotation:** Enforces idle and max-lifetime timers on TCP streams, and automatically drains/rotates sessions (WebSocket close `1001`) when subrequest budgets are exhausted so clients can seamlessly reconnect.
+## How it works
 
----
+* **Ports 80/443 are sniffed.** Plaintext HTTP requests are served with the Worker's `fetch()`, with
+  keep-alive, chunked responses, decoded bodies, separate `Set-Cookie` headers and manual redirects.
+  Everything else (the client's own TLS, WebSocket upgrades, unknown protocols) is passed through raw with
+  `connect()`.
+* **Other ports** go raw over `connect()`. The server never adds or removes TLS.
+* **Per session:** 4 fetch heads and 2 connect heads share the platform's 6 connection tokens. Extra work
+  waits in bounded queues instead of failing.
+* **Budgets:** every `fetch()`/`connect()` counts against the 50-subrequest Free-plan limit, and a
+  deterministic CPU-unit meter tracks the 10 ms Free-plan CPU limit. Before either limit is reached the
+  session drains and closes the WebSocket with code **1013**, and clients reconnect for a fresh budget.
+* **No UDP:** `CONNECT` with stream type UDP gets CLOSE `0x48`.
 
-## Intended Use Cases
+## Limitations (Cloudflare platform)
 
-* **Edge-Hosted Browser Proxies:** Powering client-side web proxy frontends (like `epoxy-tls` and `libcurl.js`) globally on Cloudflare's edge network without managing traditional VPS infrastructure.
-* **Lightweight TCP/HTTP Tunneling:** Multiplexing multiple outbound TCP and HTTP/1.x streams over a single TLS-encrypted WebSocket connection.
-* **High-Concurrency Serverless Relays:** Environments where standard serverless functions would hit connection-limit errors, utilizing `wisp-rs`'s built-in queueing and backpressure (`CONTINUE` / `0x49` throttling) to keep clients stable.
-* **Private-Relay Use:** Usage in establishing a private relay for proxys such as scramjet to avoid trafic veiwing on public wisp servers (or use in other wisp projects)
-
-> [!NOTE]
-> If you like or decide to use this project, feel free to give it a **Star**!
-
----
+1. **HTTPS to Cloudflare-fronted sites does not work.** epoxy-tls and libcurl.js do TLS in the client, so
+   the Worker must open a raw socket, and `connect()` refuses Cloudflare's own IP ranges. Those streams end
+   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker.
+2. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
+   each raw connection counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
+   reconnect by itself.** Later requests fail with `MuxTaskEnded` until the app creates a new transport
+   (for example by calling bare-mux `setTransport` again). Workers Paid raises the limit (set
+   `SUBREQUEST_SOFT_LIMIT` to match your plan).
+3. **Raw TCP concurrency is `CONNECT_HEADS` (default 2, max 3).** Further raw streams, which includes every
+   HTTPS host, queue. An idle raw stream is closed after 5 s when others are waiting, and after 60 s
+   otherwise.
+4. **CPU.** The Free plan's 10 ms CPU limit covers the whole WebSocket session, so forwarding megabytes on
+   the Free plan triggers a CPU drain (`1013`) early. `CPU_UNITS_SOFT` is calibrated for the Free plan;
+   raise it on Workers Paid.
 
 ## Deployment
 
-Since this is a **Cloudflare Workers** Project, it is expected that you have a cloudflare account.
+Prerequisites: a Cloudflare account, Rust stable with `rustup target add wasm32-unknown-unknown`, and
+Node.js 22+.
 
----
+```sh
+cd test && npm install            # installs wrangler (and the test clients)
+npx wrangler login
+cd .. && npx --prefix test wrangler deploy
+```
 
-## Client Compatibility
+The Worker is served at `wss://wisp-rs.<your-subdomain>.workers.dev/` (any path ending in `/`, for example
+`/wisp/`). For Cloudflare's Git-integrated builds, which have no Rust installed, use this build command:
+`curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . "$HOME/.cargo/env" && rustup target add wasm32-unknown-unknown && npx wrangler deploy`.
 
-| Client / Mode | Configuration & Behavior |
-| :--- | :--- |
-| **`epoxy-tls`** | Connect to `wss://<host>/wisp/` with **Wisp v2 disabled** (this profile implements Wisp v1 only). |
-| **`libcurl.js`** | Set the WebSocket transport URL to `wss://<host>/wisp/`. |
-| **Plain HTTP (`80` / `443`)** | Routed through the HTTP lane via `fetch()`. |
-| **Client-Side TLS** | Automatically detected via `LANE_FALLBACK=tcp` and routed through raw TCP slots. |
+### Configuration (`wrangler.toml` `[vars]`, all optional)
 
----
+| Var | Default | Meaning |
+|---|---|---|
+| `FETCH_HEADS` | 4 (1–4) | concurrent plain-HTTP streams |
+| `CONNECT_HEADS` | 2 (1–3) | concurrent raw TCP streams |
+| `STREAM_BUFFER_PACKETS` | 128 | per-stream window advertised in CONTINUE |
+| `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
+| `CPU_UNITS_SOFT` | 6000 | session drains at this many CPU units |
+| `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
+| `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark) |
 
-> **Deployment Note:** While functional on the Cloudflare Workers Free tier for light testing, forwarding substantial data will quickly exceed the 10 ms Free CPU limit. **Workers Paid** is recommended for production workloads.
+## Client compatibility
 
-Developed By Sriail
+| Client | Setting |
+|---|---|
+| `epoxy-tls` / `@mercuryworkshop/epoxy-transport` | `wisp: "wss://<host>/"` with `wisp_v2: false` |
+| `libcurl.js` | WebSocket URL `wss://<host>/` |
+
+## Testing
+
+`test/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
+`@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See [test/README.md](./test/README.md).
+`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits).
+
+Developed by Sriail

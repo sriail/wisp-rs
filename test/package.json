@@ -1,0 +1,15 @@
+{
+  "name": "wisp-rs-tests",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests for the wisp-rs Worker: raw Wisp v1 byte-level checks and the real epoxy-tls client.",
+  "scripts": {
+    "dev": "node run.mjs dev",
+    "test:local": "node run.mjs local",
+    "test:prod": "node run.mjs prod"
+  },
+  "devDependencies": {
+    "@mercuryworkshop/epoxy-transport": "3.0.2",
+    "wrangler": "^4"
+  }
+}

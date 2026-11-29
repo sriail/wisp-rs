@@ -1,21 +1,28 @@
 [package]
 name = "wisp-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+license = "MIT"
+description = "Wisp v1.2 server (TCP-only) for Cloudflare Workers"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-worker = "0.4.0"
-futures = "0.3"
-wasm-bindgen-futures = "=0.4.55"
-web-sys = "=0.3.82"
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }
+# Pin the minor version (PORTING.md §1). worker-build is installed by the wrangler build step.
+worker = "0.9.0"
+wasm-bindgen-futures = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-channel = "2"
+httparse = { version = "1", default-features = false }
+tokio = { version = "1", default-features = false, features = ["io-util"] }
 console_error_panic_hook = "0.1"
 
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
-strip = true
+# Do NOT set `strip = true`: it can break wasm-bindgen feature detection.
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O"]
