@@ -58,8 +58,8 @@ cd .. && npx --prefix test wrangler deploy
 ```
 
 The Worker is served at `wss://wisp-rs.<your-subdomain>.workers.dev/` (any path ending in `/`, for example
-`/wisp/`). For Cloudflare's Git-integrated builds, which have no Rust installed, use this build command:
-`curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . "$HOME/.cargo/env" && rustup target add wasm32-unknown-unknown && npx wrangler deploy`.
+`/wisp/`). Cloudflare's Git-integrated builds (Workers Builds) work unchanged: the `[build]` command in
+`wrangler.toml` installs Rust with rustup when `cargo` is missing, so the default deploy command is enough.
 
 ### Configuration (`wrangler.toml` `[vars]`, all optional)
 

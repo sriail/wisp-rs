@@ -5,9 +5,11 @@ compatibility_date = "2026-11-25"
 workers_dev = true
 
 [build]
-# Needs Rust + the wasm32-unknown-unknown target on PATH. Works from cmd.exe and sh alike.
-# For Cloudflare Git builds, see README "Deployment" for the rustup bootstrap.
-command = "cargo install -q worker-build && worker-build --release"
+# One command for every environment: wrangler runs it through cmd.exe on Windows and sh elsewhere,
+# so it is a Node one-liner (Node is always present with wrangler). It installs Rust with rustup only
+# when cargo is missing (Cloudflare Workers Builds has none), adds the wasm target, then runs
+# `cargo install -q worker-build && worker-build --release` as PORTING.md specifies.
+command = '''node -e "const {execSync} = require('child_process'), os = require('os'), path = require('path'); process.env.PATH = path.join(os.homedir(), '.cargo', 'bin') + path.delimiter + process.env.PATH; const run = (c) => execSync(c, { stdio: 'inherit' }); try { execSync('cargo --version', { stdio: 'ignore' }); } catch { run('curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'); } run('rustup target add wasm32-unknown-unknown'); run('cargo install -q worker-build'); run('worker-build --release');"'''
 
 [observability]
 enabled = true
