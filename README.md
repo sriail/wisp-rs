@@ -58,8 +58,13 @@ cd .. && npx --prefix test wrangler deploy
 ```
 
 The Worker is served at `wss://wisp-rs.<your-subdomain>.workers.dev/` (any path ending in `/`, for example
-`/wisp/`). Cloudflare's Git-integrated builds (Workers Builds) work unchanged: the `[build]` command in
-`wrangler.toml` installs Rust with rustup when `cargo` is missing, so the default deploy command is enough.
+`/wisp/`).
+
+**Cloudflare Git builds (Workers Builds):** leave the dashboard's *Build command* **empty** and keep the
+default deploy command (`npx wrangler deploy`). The `[build]` command in `wrangler.toml` installs Rust with
+rustup when `cargo` is missing and builds with a worker-build that matches the `worker` crate. A dashboard
+build command that pins an old worker-build (for example `cargo install --locked worker-build --version
+0.1.14`) fails with a wasm-bindgen schema mismatch (0.2.105 vs 0.2.130).
 
 ### Configuration (`wrangler.toml` `[vars]`, all optional)
 
