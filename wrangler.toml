@@ -18,7 +18,7 @@ FETCH_HEADS = "4"             # 1-4
 CONNECT_HEADS = "2"           # 1-3 (at least 3 of the 6 connection tokens always stay usable by fetch)
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
-CPU_UNITS_SOFT = "6000"       # heuristic CPU ceiling; calibrated against Error 1102 on the Free plan
+CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
 

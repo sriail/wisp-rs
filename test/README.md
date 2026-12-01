@@ -21,6 +21,11 @@ node run.mjs local               # terminal 2: both suites against wss://localho
 WISP_URL=wss://wisp-rs.<sub>.workers.dev/ node run.mjs prod
 ```
 
+`calibrate.mjs` measures the CPU-unit count at which the platform kills a session. Upload a version with the
+meter lifted (`npx wrangler versions upload --var CPU_UNITS_SOFT:100000000`), run
+`WISP_URL=wss://<preview>/ node calibrate.mjs 3`, and set `CPU_UNITS_SOFT` to about 60% of the lowest value.
+On the Free plan sessions were killed at 27k–33k units, so the default is 16000.
+
 Options: `--quick` skips the long transfers and the drain tests; `--only=<text>` runs only the tests whose
 name contains `<text>`.
 

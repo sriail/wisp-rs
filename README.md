@@ -41,9 +41,10 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 3. **Raw TCP concurrency is `CONNECT_HEADS` (default 2, max 3).** Further raw streams, which includes every
    HTTPS host, queue. An idle raw stream is closed after 5 s when others are waiting, and after 60 s
    otherwise.
-4. **CPU.** The Free plan's 10 ms CPU limit covers the whole WebSocket session, so forwarding megabytes on
-   the Free plan triggers a CPU drain (`1013`) early. `CPU_UNITS_SOFT` is calibrated for the Free plan;
-   raise it on Workers Paid.
+4. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
+   about 27k–33k CPU units, which is roughly 55–65 MiB relayed. `CPU_UNITS_SOFT = 16000` (about 60% of that)
+   makes the session drain cleanly with `1013` at roughly 30–40 MiB instead. Raise it on Workers Paid and
+   re-measure with `test/calibrate.mjs`.
 
 ## Deployment
 
@@ -68,7 +69,7 @@ The Worker is served at `wss://wisp-rs.<your-subdomain>.workers.dev/` (any path 
 | `CONNECT_HEADS` | 2 (1–3) | concurrent raw TCP streams |
 | `STREAM_BUFFER_PACKETS` | 128 | per-stream window advertised in CONTINUE |
 | `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
-| `CPU_UNITS_SOFT` | 6000 | session drains at this many CPU units |
+| `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
 | `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
 | `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark) |
 

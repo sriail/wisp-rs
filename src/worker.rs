@@ -47,7 +47,7 @@ pub mod consts {
     /// "Try again later" — allowed by Workers' close-code rules.
     pub const WS_DRAIN_CLOSE_CODE: u16 = 1013;
     /// Heuristic CPU-unit ceiling; calibrated against Error 1102 (see README). Tunable via env.
-    pub const CPU_UNITS_SOFT: u64 = 6_000;
+    pub const CPU_UNITS_SOFT: u64 = 16_000;
     /// How long a port-80/443 stream may wait for its first bytes before it is treated as raw.
     pub const SNIFF_WAIT_MS: u64 = 2_000;
     /// While raw-TCP jobs are waiting for a connect head, an active raw stream that has been
