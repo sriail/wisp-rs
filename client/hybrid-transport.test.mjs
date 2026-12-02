@@ -10,6 +10,8 @@ import HybridTransport, {
   RESPONSE_HEADER,
   ERROR_HEADER,
   REQUEST_HEADER,
+  shouldPinRoute,
+  isSessionEnded,
 } from "./hybrid-transport.mjs";
 
 test("request envelope matches the Worker's decoder (same bytes as the Rust test)", () => {
@@ -154,6 +156,90 @@ test("aborted requests and non-HTTP URLs never fall back", async () => {
   await assert.rejects(h.request(new URL("https://example.com/"), "GET", null, [], ac.signal), /tls handshake eof/);
   await assert.rejects(h.request(new URL("wss://example.com/"), "GET", null, [], undefined), /tls handshake eof/);
   assert.equal(fcalls.length, 0);
+});
+
+test("shouldPinRoute / isSessionEnded", () => {
+  assert.equal(shouldPinRoute(250), true, "Cloudflare refusal arrives in well under a second");
+  assert.equal(shouldPinRoute(3000), true);
+  assert.equal(shouldPinRoute(3001), false);
+  assert.equal(shouldPinRoute(15000), false, "queue/connect timeouts are slow");
+  assert.equal(isSessionEnded(new Error("Hyper client: …(Connect, Wisp(MuxTaskEnded)) (Multiplexor task ended)")), true);
+  assert.equal(isSessionEnded(new Error("tls handshake eof")), false);
+});
+
+test("a slow Wisp failure still falls back but does not pin the host", async () => {
+  let t = 0;
+  const slowInner = {
+    ready: true,
+    async request() {
+      t += 12000; // e.g. a 0x43 queue/connect timeout on a busy session
+      throw new Error("tls handshake eof");
+    },
+  };
+  const fcalls = [];
+  const h = hybrid(slowInner, fakeFetchOk(undefined, fcalls), () => t);
+  const r = await h.request(new URL("https://www.gstatic.com/x"), "GET", null, [], undefined);
+  assert.equal(r.status, 200, "request still served via the fallback");
+  assert.equal(fcalls.length, 1);
+  assert.equal(h.cache.route("www.gstatic.com"), "wisp", "transient failure must not pin the host");
+  assert.equal(h.stats.pinned, 0);
+});
+
+test("a fast Wisp failure pins the host", async () => {
+  const h = hybrid(fakeInner("fail"), fakeFetchOk(), () => 0);
+  await h.request(new URL("https://example.com/"), "GET", null, [], undefined);
+  assert.equal(h.cache.route("example.com"), "fetch");
+  assert.equal(h.stats.pinned, 1);
+});
+
+test("an ended Wisp session is reconnected and retried on Wisp, not sent to /fetch", async () => {
+  let made = 0;
+  class FakeEpoxy {
+    constructor(opts) {
+      this.opts = opts;
+      this.ready = false;
+      this.n = ++made;
+    }
+    async init() {
+      this.ready = true;
+    }
+    async request() {
+      if (this.n === 1) throw new Error("Hyper client: Error(Connect, Wisp(MuxTaskEnded)) (Multiplexor task ended)");
+      return { body: null, headers: [], status: 200, statusText: "OK" };
+    }
+  }
+  const first = new FakeEpoxy({ wisp: "wss://w.example/" });
+  await first.init();
+  const fcalls = [];
+  const h = hybrid(first, fakeFetchOk(undefined, fcalls));
+  const r = await h.request(new URL("https://www.google.com/"), "GET", null, [], undefined);
+  assert.equal(r.status, 200);
+  assert.equal(h.lastRoute, "wisp");
+  assert.equal(h.stats.reconnects, 1);
+  assert.equal(made, 2);
+  assert.equal(fcalls.length, 0, "no fallback needed");
+  assert.equal(h.cache.route("www.google.com"), "wisp");
+});
+
+test("a wrapped transport that was never initialised is initialised lazily, once", async () => {
+  let inits = 0;
+  const inner = {
+    ready: false,
+    async init() {
+      inits++;
+      await new Promise((r) => setTimeout(r, 5));
+      this.ready = true;
+    },
+    async request() {
+      if (!this.ready) throw new Error("Cannot read properties of null (reading 'fetch')");
+      return { body: null, headers: [], status: 200, statusText: "OK" };
+    },
+  };
+  const h = hybrid(inner, fakeFetchOk());
+  const rs = await Promise.all([1, 2, 3].map((i) => h.request(new URL(`https://a.com/${i}`), "GET", null, [], undefined)));
+  assert.deepEqual(rs.map((r) => r.status), [200, 200, 200]);
+  assert.equal(inits, 1);
+  assert.equal(h.stats.wisp, 3);
 });
 
 test("oversized header envelopes are refused client-side", async () => {

@@ -10,6 +10,16 @@
 // "tls handshake eof"), so the trigger is "failed before headers", not "blocked": a dead host or
 // DNS failure also gets one /fetch attempt, then errors normally and is never cached.
 //
+// Caching uses failure *speed* as the "blocked" signal: the Worker refuses a Cloudflare-owned
+// address within milliseconds, so the Wisp attempt fails in well under a second, whereas a busy
+// session fails slowly (queue/connect timeouts of 10–15 s). Every pre-header failure still falls
+// back, but only a fast one pins the host to /fetch, so transient congestion cannot move a
+// non-Cloudflare host off end-to-end TLS for the whole TTL.
+//
+// When the Wisp session itself has ended (epoxy reports "MuxTaskEnded" after the server's 1013
+// drain and never reconnects), the inner transport is recreated and the request retried on Wisp
+// once before falling back.
+//
 // Usage with bare-mux: setTransport("<url>/hybrid-transport.mjs", [{ wisp, epoxyModule, ... }])
 // Options:
 //   wisp          Wisp URL (wss://…/), passed to the inner transport.
@@ -20,6 +30,8 @@
 //                 not given (default "@mercuryworkshop/epoxy-transport").
 //   routeTtlMs    how long a host stays on the /fetch route after a successful fallback
 //                 (default 10 minutes).
+//   fastFailureMs a Wisp failure at most this long after the request started counts as "blocked"
+//                 and may pin the host to /fetch (default 3000).
 //   fetch         fetch implementation (default globalThis.fetch).
 
 export const REQUEST_HEADER = "x-wisp-fetch-request";
@@ -28,6 +40,17 @@ export const ERROR_HEADER = "x-wisp-fetch-error";
 /// Conservative cap: Cloudflare limits total request header size; oversize envelopes are not sent.
 export const MAX_ENVELOPE_BYTES = 32 * 1024;
 export const DEFAULT_ROUTE_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_FAST_FAILURE_MS = 3000;
+
+/** epoxy's error once its Wisp WebSocket is gone; it does not reconnect on its own. */
+export function isSessionEnded(err) {
+  return /MuxTaskEnded|Multiplexor task ended/i.test(String(err?.message ?? err));
+}
+
+/** Only a quick pre-header failure looks like the Worker refusing a Cloudflare-owned address. */
+export function shouldPinRoute(failedAfterMs, fastFailureMs = DEFAULT_FAST_FAILURE_MS) {
+  return failedAfterMs <= fastFailureMs;
+}
 
 const BODYLESS_METHODS = new Set(["GET", "HEAD"]);
 
@@ -100,8 +123,12 @@ export default class HybridTransport {
     this.fetchUrl = opts.fetchUrl ?? defaultFetchUrl(opts.wisp);
     this.cache = new RouteCache(opts.routeTtlMs ?? DEFAULT_ROUTE_TTL_MS, opts.now);
     this.fetchImpl = opts.fetch ?? ((...a) => globalThis.fetch(...a));
-    this.stats = { wisp: 0, fetch: 0, fallbacks: 0 };
+    this.fastFailureMs = opts.fastFailureMs ?? DEFAULT_FAST_FAILURE_MS;
+    this.now = opts.now ?? (() => Date.now());
+    this.stats = { wisp: 0, fetch: 0, fallbacks: 0, pinned: 0, reconnects: 0 };
     this.lastRoute = null;
+    this.initPromise = null;
+    this.reconnectPromise = null;
   }
 
   async init() {
@@ -113,9 +140,29 @@ export default class HybridTransport {
     this.ready = true;
   }
 
+  /** Initialises lazily too: a wrapped transport may be handed over before anyone calls init(). */
+  #ensureInit() {
+    if (this.ready && this.inner?.ready !== false) return Promise.resolve();
+    this.initPromise ??= this.init().finally(() => (this.initPromise = null));
+    return this.initPromise;
+  }
+
+  /** Replaces a dead inner transport (epoxy never reconnects after its Wisp session ended). */
+  #reconnect() {
+    this.reconnectPromise ??= (async () => {
+      const old = this.inner;
+      const fresh = new old.constructor(old.opts ?? this.opts);
+      await fresh.init();
+      this.inner = fresh;
+      this.stats.reconnects++;
+    })().finally(() => (this.reconnectPromise = null));
+    return this.reconnectPromise;
+  }
+
   async meta() {}
 
   async request(remote, method, body, headers, signal) {
+    await this.#ensureInit();
     const buffered = await bufferBody(body); // before the first attempt, so a retry can resend it
     const httpish = remote.protocol === "http:" || remote.protocol === "https:";
     const host = remote.host;
@@ -126,14 +173,13 @@ export default class HybridTransport {
       return res;
     }
 
+    const started = this.now();
     try {
       // The inner transport resolves once response headers arrived; a rejection therefore means
       // nothing was received yet, so retrying the whole request cannot duplicate a response.
-      const res = await this.inner.request(remote, method, buffered, headers, signal);
-      this.stats.wisp++;
-      this.lastRoute = "wisp";
-      return res;
+      return await this.#viaWisp(remote, method, buffered, headers, signal);
     } catch (wispErr) {
+      const failedAfter = this.now() - started;
       if (!httpish || signal?.aborted) throw wispErr;
       let res;
       try {
@@ -143,9 +189,28 @@ export default class HybridTransport {
         throw new Error(`${wispErr?.message ?? wispErr} (fetch fallback: ${fetchErr?.message ?? fetchErr})`, { cause: wispErr });
       }
       this.stats.fallbacks++;
-      this.cache.recordFetchSuccess(host); // only after the fallback actually succeeded
+      // Cache only after the fallback succeeded, and only when Wisp failed fast (= refused).
+      if (shouldPinRoute(failedAfter, this.fastFailureMs)) {
+        this.cache.recordFetchSuccess(host);
+        this.stats.pinned++;
+      }
       return res;
     }
+  }
+
+  async #viaWisp(remote, method, buffered, headers, signal) {
+    let res;
+    try {
+      res = await this.inner.request(remote, method, buffered, headers, signal);
+    } catch (err) {
+      if (!isSessionEnded(err) || signal?.aborted) throw err;
+      // The Wisp session itself is gone (e.g. drained with 1013): reconnect once and retry.
+      await this.#reconnect();
+      res = await this.inner.request(remote, method, buffered, headers, signal);
+    }
+    this.stats.wisp++;
+    this.lastRoute = "wisp";
+    return res;
   }
 
   async #viaFetch(remote, method, buffered, headers, signal) {
