@@ -43,6 +43,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if !path.starts_with(cfg.path_prefix.as_str()) || !path.ends_with('/') {
         return plain(404, "Not Found\n", false);
     }
+    // EXPERIMENTAL: plain-HTTP fallback for requests whose Wisp stream was refused (see
+    // worker::fetch_endpoint). Same gate as the Wisp endpoint: https and PATH_PREFIX.
+    if path == format!("{}fetch/", cfg.path_prefix) {
+        return worker::fetch_endpoint::handle(req).await;
+    }
     let wants_ws = req
         .headers()
         .get("upgrade")?

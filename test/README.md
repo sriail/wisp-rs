@@ -33,3 +33,15 @@ Locally, `run.mjs dev` sets `DEBUG_STATS=1` (one stats line per session in the w
 `CPU_UNITS_SOFT`, because local workerd has no CPU limit. Local runs accept wrangler's self-signed
 certificate. Production runs verify TLS. In local mode, HTTPS to Cloudflare-fronted hosts succeeds, because
 local `connect()` isn't restricted. In production it must fail with a mapped CLOSE.
+
+## Experimental /fetch fallback
+
+`hybrid-e2e.mjs` drives the real epoxy-transport wrapped by `client/hybrid-transport.mjs` against a
+deployed Worker and prints a markdown pass/fail table (Wisp path for non-Cloudflare hosts, `/fetch`
+fallback for Cloudflare-hosted ones):
+
+```sh
+WISP_URL=wss://<preview>.workers.dev/ node hybrid-e2e.mjs
+```
+
+The client's pure logic has its own unit tests: `node --test client/` (from the repo root).

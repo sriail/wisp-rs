@@ -719,6 +719,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures-util",
  "httparse",
+ "serde_json",
  "tokio",
  "wasm-bindgen-futures",
  "worker",
