@@ -5,10 +5,6 @@ compatibility_date = "2026-11-25"
 workers_dev = true
 
 [build]
-# One command for every environment: wrangler runs it through cmd.exe on Windows and sh elsewhere,
-# so it is a Node one-liner (Node is always present with wrangler). It installs Rust with rustup only
-# when cargo is missing (Cloudflare Workers Builds has none), adds the wasm target, then runs
-# `cargo install -q worker-build && worker-build --release` as PORTING.md specifies.
 command = '''node -e "const {execSync} = require('child_process'), os = require('os'), path = require('path'); process.env.PATH = path.join(os.homedir(), '.cargo', 'bin') + path.delimiter + process.env.PATH; const run = (c) => execSync(c, { stdio: 'inherit' }); try { execSync('cargo --version', { stdio: 'ignore' }); } catch { run('curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'); } run('rustup target add wasm32-unknown-unknown'); run('cargo install -q worker-build'); run('worker-build --release');"'''
 
 [observability]
@@ -32,7 +28,3 @@ SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
-
-# [limits] is intentionally omitted: cpu_ms is a paid-plan setting.
-# Optional custom domain (must serve HTTPS):
-# routes = [{ pattern = "wisp.example.com", custom_domain = true }]
