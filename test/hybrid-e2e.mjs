@@ -174,6 +174,22 @@ await row("Large response streams (tens of MB, Cloudflare-hosted)", "fetch", asy
   return `${src}: ${bytes} bytes in ${chunks} chunks; headers ${tHeaders} ms, first byte ${tFirst} ms, done ${total} ms`;
 });
 
+await row("Session drained (1013) → epoxy reconnected, request stays on Wisp", "wisp", async (t) => {
+  // 47 plain-HTTP requests use up the session's subrequest budget; the server closes with 1013 and
+  // epoxy alone would fail every later request with MuxTaskEnded.
+  for (let i = 0; i < 47; i++) {
+    const r = await t.request(new URL(`http://httpbin.org/get?i=${i}`), "GET", null, [], undefined);
+    await text(r);
+  }
+  await new Promise((r) => setTimeout(r, 4000)); // drain grace + 1013 close
+  const r = await t.request(new URL("https://www.google.com/generate_204"), "GET", null, [], undefined);
+  await text(r);
+  assert(r.status === 204, "status " + r.status);
+  assert(t.stats.reconnects >= 1, "no reconnect happened");
+  assert(t.stats.fallbacks === 0, "fell back instead of reconnecting");
+  return `reconnects ${t.stats.reconnects}, ${t.stats.wisp} requests on Wisp, no fallback`;
+});
+
 console.log("\n| # | Case | Result | Route | Time | Detail |\n|---|---|---|---|---|---|");
 rows.forEach((r, i) =>
   console.log(`| ${i + 1} | ${r.name} | ${r.ok ? "✅ pass" : "❌ fail"} | ${r.route} | ${r.ms} ms | ${r.note.replace(/\|/g, "\\|")} |`),
