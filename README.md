@@ -25,28 +25,37 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
   
 * **Per session:** 4 fetch heads and 2 connect heads share the platform's 6 connection tokens. Extra work
   waits in bounded queues instead of failing.
+  
 * **Budgets:** every `fetch()`/`connect()` counts against the 50-subrequest Free-plan limit, and a
   deterministic CPU-unit meter tracks the 10 ms Free-plan CPU limit. Before either limit is reached the
   session drains and closes the WebSocket with code **1013**, and clients reconnect for a fresh budget.
-* **No UDP:** `CONNECT` with stream type UDP gets CLOSE `0x48`.
+  
+* **No UDP:** `CONNECT` with stream type UDP gets CLOSE `0x48`. If UDP support is on the 2027 bingo-card for
+* the Workerd runtime, a new pr will be made to add a udp slop.
 
-## Limitations (Cloudflare platform)
+## Limitations
 
 1. **HTTPS to Cloudflare-fronted sites does not work.** epoxy-tls and libcurl.js do TLS in the client, so
    the Worker must open a raw socket, and `connect()` refuses Cloudflare's own IP ranges. Those streams end
    with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker.
-2. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
+   
+3. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
    each raw connection counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
    reconnect by itself.** Later requests fail with `MuxTaskEnded` until the app creates a new transport
    (for example by calling bare-mux `setTransport` again). Workers Paid raises the limit (set
    `SUBREQUEST_SOFT_LIMIT` to match your plan).
-3. **Raw TCP concurrency is `CONNECT_HEADS` (default 2, max 3).** Further raw streams, which includes every
+   
+5. **Raw TCP concurrency is `CONNECT_HEADS` (default 2, max 3).** Further raw streams, which includes every
    HTTPS host, queue. An idle raw stream is closed after 5 s when others are waiting, and after 60 s
    otherwise.
-4. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
+   
+7. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
    about 27k–33k CPU units, which is roughly 55–65 MiB relayed. `CPU_UNITS_SOFT = 16000` (about 60% of that)
    makes the session drain cleanly with `1013` at roughly 30–40 MiB instead. Raise it on Workers Paid and
    re-measure with `test/calibrate.mjs`.
+
+## Uses
+
 
 ## Deployment
 
