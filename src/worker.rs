@@ -2191,6 +2191,246 @@ pub mod connect_head {
 }
 
 // ---------------------------------------------------------------------------------------------
+/// EXPERIMENTAL plain-HTTP fallback, served at `{PATH_PREFIX}fetch/`. Not part of Wisp.
+///
+/// `connect()` cannot reach Cloudflare's own IP ranges, so a Wisp stream to a Cloudflare-hosted
+/// site fails (CLOSE `0x48`). Because the client runs TLS end to end, the Worker only sees
+/// ciphertext and cannot switch to `fetch()` mid-stream. Instead, a client transport retries the
+/// *whole request* here, before any response headers were received, and the Worker performs it
+/// with `fetch()`. Everything else keeps end-to-end TLS over Wisp.
+///
+/// Request:  `POST {PATH_PREFIX}fetch/`, header `x-wisp-fetch-request` = percent-encoded JSON
+///           `{"m": method, "u": url, "h": [[name, value], ...]}`, body = the real request body.
+/// Response: always HTTP 200 with the upstream body streamed through, plus header
+///           `x-wisp-fetch-response` = percent-encoded JSON
+///           `{"s": status, "t": statusText, "h": [[name, value], ...], "c": [set-cookie, ...]}`.
+///           Failures before an upstream response: a non-200 status with `x-wisp-fetch-error`.
+///
+/// TODO(websocket-fallback): WebSocket upgrades are out of scope; a WebSocket to a
+/// Cloudflare-hosted site still fails over Wisp.
+pub mod fetch_endpoint {
+    use super::session::policy;
+    use ::worker::wasm_bindgen::JsCast;
+    use ::worker::{Headers, Method, Request, RequestInit, RequestRedirect, Response, Result, Url};
+
+    pub const REQUEST_HEADER: &str = "x-wisp-fetch-request";
+    pub const RESPONSE_HEADER: &str = "x-wisp-fetch-response";
+    pub const ERROR_HEADER: &str = "x-wisp-fetch-error";
+
+    /// Methods forwarded upstream (`Method::from` maps anything else to GET, so check first).
+    const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"];
+
+    /// Request headers never forwarded: hop-by-hop, set by the runtime, or this envelope's own.
+    const DROP_REQ: [&str; 12] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+        REQUEST_HEADER,
+    ];
+
+    /// Response headers dropped: hop-by-hop, plus framing that no longer applies because
+    /// `fetch()` already decoded the body. `set-cookie` travels separately so each stays whole.
+    const DROP_RESP: [&str; 12] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-encoding",
+        "content-length",
+        "set-cookie",
+    ];
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Envelope {
+        pub method: String,
+        pub url: String,
+        pub headers: Vec<(String, String)>,
+    }
+
+    /// `encodeURIComponent`-compatible percent encoding (header values stay ASCII).
+    pub fn percent_encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    pub fn percent_decode(s: &str) -> Option<String> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
+    pub fn decode_request(raw: &str) -> std::result::Result<Envelope, &'static str> {
+        let json = percent_decode(raw).ok_or("envelope is not valid percent-encoded UTF-8")?;
+        let v: serde_json::Value = serde_json::from_str(&json).map_err(|_| "envelope is not JSON")?;
+        let method = v["m"].as_str().ok_or("missing method")?.to_ascii_uppercase();
+        let url = v["u"].as_str().ok_or("missing url")?.to_string();
+        let mut headers = Vec::new();
+        for pair in v["h"].as_array().ok_or("missing headers")? {
+            let (Some(k), Some(val)) = (pair[0].as_str(), pair[1].as_str()) else {
+                return Err("headers must be [name, value] string pairs");
+            };
+            headers.push((k.to_string(), val.to_string()));
+        }
+        Ok(Envelope { method, url, headers })
+    }
+
+    pub fn encode_response(status: u16, status_text: &str, headers: &[(String, String)], cookies: &[String]) -> String {
+        let h: Vec<[&str; 2]> = headers.iter().map(|(k, v)| [k.as_str(), v.as_str()]).collect();
+        let v = serde_json::json!({ "s": status, "t": status_text, "h": h, "c": cookies });
+        percent_encode(&v.to_string())
+    }
+
+    /// The upstream target: http(s) only, not a private/loopback/internal address (same policy
+    /// as Wisp CONNECT; hostnames are checked as written, since the Worker cannot resolve DNS),
+    /// and never this Worker's own host.
+    pub fn check_target(raw: &str, own_host: &str) -> std::result::Result<Url, &'static str> {
+        let url = Url::parse(raw).map_err(|_| "invalid url")?;
+        let port = match url.scheme() {
+            "http" | "https" => url.port_or_known_default().ok_or("invalid port")?,
+            _ => return Err("only http and https urls are allowed"),
+        };
+        let host = policy::normalize(url.host_str().ok_or("url has no host")?);
+        if host.is_empty() || host.eq_ignore_ascii_case(&policy::normalize(own_host)) {
+            return Err("refusing to fetch this worker's own origin");
+        }
+        policy::check(&host, port).map_err(|_| "destination is not allowed")?;
+        Ok(url)
+    }
+
+    pub fn is_bodyless(method: &str, status: u16) -> bool {
+        method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status)
+    }
+
+    fn cors(h: &Headers) -> Result<()> {
+        h.set("access-control-allow-origin", "*")?;
+        h.set("access-control-allow-methods", "POST, OPTIONS")?;
+        h.set("access-control-allow-headers", &format!("{REQUEST_HEADER}, content-type"))?;
+        h.set("access-control-expose-headers", &format!("{RESPONSE_HEADER}, {ERROR_HEADER}"))?;
+        h.set("access-control-max-age", "86400")
+    }
+
+    fn fail(status: u16, msg: &str) -> Result<Response> {
+        let mut resp = Response::ok(format!("{msg}\n"))?.with_status(status);
+        let h = resp.headers_mut();
+        h.set("content-type", "text/plain; charset=utf-8")?;
+        h.set(ERROR_HEADER, &percent_encode(msg))?;
+        cors(h)?;
+        Ok(resp)
+    }
+
+    pub async fn handle(req: Request) -> Result<Response> {
+        match req.method() {
+            Method::Options => {
+                let mut resp = Response::empty()?.with_status(204);
+                cors(resp.headers_mut())?;
+                return Ok(resp);
+            }
+            Method::Post => {}
+            _ => return fail(405, "use POST"),
+        }
+        let Some(raw) = req.headers().get(REQUEST_HEADER)? else {
+            return fail(400, "missing x-wisp-fetch-request header");
+        };
+        let env = match decode_request(&raw) {
+            Ok(e) => e,
+            Err(e) => return fail(400, e),
+        };
+        if !METHODS.contains(&env.method.as_str()) {
+            return fail(400, "unsupported method");
+        }
+        let own = req.url()?;
+        let target = match check_target(&env.url, own.host_str().unwrap_or("")) {
+            Ok(u) => u,
+            Err(e) => return fail(403, e),
+        };
+
+        let headers = Headers::new();
+        for (k, v) in &env.headers {
+            let k = k.to_ascii_lowercase();
+            if DROP_REQ.contains(&k.as_str()) || k.starts_with("proxy-") || k.starts_with("cf-") {
+                continue;
+            }
+            let _ = headers.append(&k, v);
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::from(env.method.clone()))
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual); // the client sees 3xx itself
+        if env.method != "GET" && env.method != "HEAD" {
+            // The body streams through untouched.
+            init.with_body(req.inner().body().map(Into::into));
+        }
+        let upstream_req = Request::new_with_init(target.as_str(), &init)?;
+
+        // Call the global fetch() directly: workers-rs' Fetch drops the upstream statusText.
+        let global: ::worker::web_sys::WorkerGlobalScope = ::worker::js_sys::global().unchecked_into();
+        let up = match ::worker::wasm_bindgen_futures::JsFuture::from(global.fetch_with_request(upstream_req.inner())).await {
+            Ok(v) => v.unchecked_into::<::worker::web_sys::Response>(),
+            Err(e) => {
+                let msg = ::worker::Error::from(e).to_string();
+                return fail(502, &format!("upstream fetch failed: {msg}"));
+            }
+        };
+
+        let status = up.status();
+        let up_headers = Headers(up.headers());
+        let mut kept = Vec::new();
+        for (k, v) in up_headers.entries() {
+            let k = k.to_ascii_lowercase();
+            if !DROP_RESP.contains(&k.as_str()) {
+                kept.push((k, v));
+            }
+        }
+        let cookies = up_headers.get_all("set-cookie").unwrap_or_default();
+        let envelope = encode_response(status, &up.status_text(), &kept, &cookies);
+
+        let out_headers = Headers::new();
+        out_headers.set(RESPONSE_HEADER, &envelope)?;
+        out_headers.set("content-type", "application/octet-stream")?;
+        out_headers.set("cache-control", "no-store")?;
+        cors(&out_headers)?;
+        let init = ::worker::web_sys::ResponseInit::new();
+        init.set_status(200);
+        init.set_headers(&out_headers.0);
+        // Stream the (already decoded) upstream body through without buffering it.
+        let body = if is_bodyless(&env.method, status) { None } else { up.body() };
+        let out = ::worker::web_sys::Response::new_with_opt_readable_stream_and_init(body.as_ref(), &init)?;
+        Ok(Response::from(out))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::codec::*;
@@ -2318,6 +2558,58 @@ mod tests {
         assert_eq!(errors::map("TCP Loop detected"), REASON_BLOCKED);
         assert_eq!(errors::map("Too many subrequests."), REASON_THROTTLED);
         assert_eq!(errors::map("Network connection lost."), REASON_NETWORK_ERROR);
+    }
+
+    #[test]
+    fn fetch_envelope_round_trip() {
+        use super::fetch_endpoint::*;
+        // What the client's encodeURIComponent(JSON.stringify(...)) produces.
+        let raw = "%7B%22m%22%3A%22post%22%2C%22u%22%3A%22https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%22%2C%22h%22%3A%5B%5B%22content-type%22%2C%22text%2Fplain%22%5D%2C%5B%22x-%C3%A9%22%2C%22%E2%9C%93%22%5D%5D%7D";
+        let env = decode_request(raw).unwrap();
+        assert_eq!(env.method, "POST");
+        assert_eq!(env.url, "https://example.com/a?b=1");
+        assert_eq!(
+            env.headers,
+            vec![("content-type".into(), "text/plain".into()), ("x-é".into(), "✓".into())]
+        );
+        assert!(decode_request("%7Bnot json").is_err());
+        assert!(decode_request("%ZZ").is_err());
+        assert!(decode_request("%7B%22m%22%3A%22GET%22%7D").is_err()); // no url/headers
+
+        let enc = encode_response(
+            302,
+            "Found",
+            &[("location".into(), "/next".into())],
+            &["a=1; Path=/".into(), "b=2, c".into()],
+        );
+        assert!(enc.bytes().all(|b| b.is_ascii_graphic()), "header-safe ASCII");
+        let json: serde_json::Value = serde_json::from_str(&percent_decode(&enc).unwrap()).unwrap();
+        assert_eq!(json["s"], 302);
+        assert_eq!(json["t"], "Found");
+        assert_eq!(json["h"][0][1], "/next");
+        assert_eq!(json["c"][1], "b=2, c"); // each Set-Cookie stays whole, commas included
+        assert_eq!(percent_decode(&percent_encode("a b/é?&=")).unwrap(), "a b/é?&=");
+    }
+
+    #[test]
+    fn fetch_target_policy() {
+        use super::fetch_endpoint::*;
+        let own = "wisp-rs.example.workers.dev";
+        assert!(check_target("https://example.com/", own).is_ok());
+        assert!(check_target("http://example.com:8080/x", own).is_ok());
+        assert!(check_target("https://wisp-rs.example.workers.dev/fetch/", own).is_err());
+        assert!(check_target("https://WISP-RS.example.workers.dev./", own).is_err());
+        assert!(check_target("http://127.0.0.1/", own).is_err());
+        assert!(check_target("http://[::1]/", own).is_err());
+        assert!(check_target("http://10.1.2.3/", own).is_err());
+        assert!(check_target("http://169.254.169.254/latest/meta-data", own).is_err());
+        assert!(check_target("http://localhost:8787/", own).is_err());
+        assert!(check_target("http://metadata.google.internal/", own).is_err());
+        assert!(check_target("ftp://example.com/", own).is_err());
+        assert!(check_target("not a url", own).is_err());
+        assert!(is_bodyless("HEAD", 200));
+        assert!(is_bodyless("GET", 204) && is_bodyless("GET", 304));
+        assert!(!is_bodyless("GET", 200));
     }
 
     #[test]
