@@ -310,6 +310,10 @@ pub mod errors {
         s.contains("too many subrequests") || (s.contains("subrequest") && s.contains("limit"))
     }
 
+    /// A `connect()` refused because the address is Cloudflare's own (`connect()` cannot reach
+    /// Cloudflare IP ranges) maps to `0x48`. Measured on a deployed Worker: an unresolvable
+    /// hostname fails with the *identical* "proxy request failed, cannot connect to the specified
+    /// address…" text, so DNS failures also get `0x48`; the two cannot be told apart here.
     pub fn map(msg: &str) -> u8 {
         let s = msg.to_ascii_lowercase();
         if is_subrequest_limit(&s) {
@@ -2314,6 +2318,16 @@ mod tests {
         assert_eq!(errors::map("TCP Loop detected"), REASON_BLOCKED);
         assert_eq!(errors::map("Too many subrequests."), REASON_THROTTLED);
         assert_eq!(errors::map("Network connection lost."), REASON_NETWORK_ERROR);
+    }
+
+    #[test]
+    fn blocked_and_dns_failure_share_one_close_code() {
+        // Exact opened() rejection text captured on a deployed Worker (2026-12-02) for both
+        // example.com:443 (Cloudflare-hosted) and an unresolvable hostname.
+        let observed = "Error: proxy request failed, cannot connect to the specified address. It looks \
+                        like you might be trying to connect to a HTTP-based service — consider using \
+                        fetch instead";
+        assert_eq!(errors::map(observed), REASON_BLOCKED);
     }
 
     fn parsed(raw: &[u8]) -> http_in::Parsed {
