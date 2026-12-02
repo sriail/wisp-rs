@@ -8,7 +8,7 @@
 
 **wisp-rs** is a [Wisp v1.2](https://github.com/MercuryWorkshop/wisp-protocol) server (by `@ading2210`)
 that runs as a Cloudflare Worker. It carries many TCP streams over one `wss://` WebSocket, for clients such
-as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and `libcurl.js`. The wire profile, including
+as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and [`libcurl.js`](https://github.com/MercuryWorkshop/libcurl-transport). The wire profile, including
 every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 > [!WARNING]
@@ -20,7 +20,9 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
   keep-alive, chunked responses, decoded bodies, separate `Set-Cookie` headers and manual redirects.
   Everything else (the client's own TLS, WebSocket upgrades, unknown protocols) is passed through raw with
   `connect()`.
-* **Other ports** go raw over `connect()`. The server never adds or removes TLS.
+  
+* **Other ports** go raw over `connect()`. The server never adds or removes TLS for security.
+  
 * **Per session:** 4 fetch heads and 2 connect heads share the platform's 6 connection tokens. Extra work
   waits in bounded queues instead of failing.
 * **Budgets:** every `fetch()`/`connect()` counts against the 50-subrequest Free-plan limit, and a
