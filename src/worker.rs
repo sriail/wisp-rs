@@ -2328,6 +2328,13 @@ pub mod fetch_endpoint {
         Ok(url)
     }
 
+    /// Cloudflare answers an unresolvable or unreachable origin with its own error page instead of
+    /// a fetch() error: HTTP 530 and a body like `error code: 1016`. That is a failed request, not
+    /// an upstream response, so it must not look like a successful fallback (it would be cached).
+    pub fn is_cloudflare_error_page(status: u16, body: &str) -> bool {
+        status == 530 && body.trim_start().starts_with("error code: ")
+    }
+
     pub fn is_bodyless(method: &str, status: u16) -> bool {
         method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status)
     }
@@ -2404,6 +2411,19 @@ pub mod fetch_endpoint {
         };
 
         let status = up.status();
+        // A 530 may be Cloudflare's own "origin DNS/unreachable" page; its body is tiny, so read it.
+        let mut buffered_530: Option<String> = None;
+        if status == 530 {
+            let body = match up.text() {
+                Ok(p) => ::worker::wasm_bindgen_futures::JsFuture::from(p).await.ok().and_then(|v| v.as_string()),
+                Err(_) => None,
+            }
+            .unwrap_or_default();
+            if is_cloudflare_error_page(status, &body) {
+                return fail(502, &format!("upstream fetch failed: Cloudflare {}", body.trim()));
+            }
+            buffered_530 = Some(body);
+        }
         let up_headers = Headers(up.headers());
         let mut kept = Vec::new();
         for (k, v) in up_headers.entries() {
@@ -2424,8 +2444,12 @@ pub mod fetch_endpoint {
         init.set_status(200);
         init.set_headers(&out_headers.0);
         // Stream the (already decoded) upstream body through without buffering it.
-        let body = if is_bodyless(&env.method, status) { None } else { up.body() };
-        let out = ::worker::web_sys::Response::new_with_opt_readable_stream_and_init(body.as_ref(), &init)?;
+        let out = if let Some(text) = buffered_530 {
+            ::worker::web_sys::Response::new_with_opt_str_and_init(Some(&text), &init)?
+        } else {
+            let body = if is_bodyless(&env.method, status) { None } else { up.body() };
+            ::worker::web_sys::Response::new_with_opt_readable_stream_and_init(body.as_ref(), &init)?
+        };
         Ok(Response::from(out))
     }
 }
@@ -2607,6 +2631,10 @@ mod tests {
         assert!(check_target("http://metadata.google.internal/", own).is_err());
         assert!(check_target("ftp://example.com/", own).is_err());
         assert!(check_target("not a url", own).is_err());
+        // Observed on a deployed Worker: fetch() to an unresolvable name returns 530 "error code: 1016".
+        assert!(is_cloudflare_error_page(530, "error code: 1016"));
+        assert!(!is_cloudflare_error_page(530, "<html>origin's own 530 page</html>"));
+        assert!(!is_cloudflare_error_page(502, "error code: 502"));
         assert!(is_bodyless("HEAD", 200));
         assert!(is_bodyless("GET", 204) && is_bodyless("GET", 304));
         assert!(!is_bodyless("GET", 200));
