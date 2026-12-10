@@ -96,6 +96,122 @@ pub mod consts {
         /// `DEBUG_STATS=1`: log one stats line per session (subrequests, CPU units, token
         /// high-water mark). Off by default to keep logging minimal.
         pub debug_stats: bool,
+        /// Optional upstream SOCKS5 proxy for raw TCP (see `socks5`). `None` = not configured.
+        pub socks5: Option<Socks5>,
+        /// `SOCKS5_MODE=always` sends every raw-TCP stream through the proxy; the default
+        /// (`fallback`) uses it only when `connect()` refuses the target (Cloudflare IPs).
+        pub socks5_always: bool,
+    }
+
+    /// Upstream SOCKS5 proxy. Built from `SOCKS5_URL` (`host`, `host:port` or
+    /// `socks5h://user:pass@host:port`), with `SOCKS5_PORT`, `SOCKS5_USERNAME` and
+    /// `SOCKS5_PASSWORD` overriding the URL's parts. The target hostname is always sent to the
+    /// proxy unresolved (socks5h semantics), so `socks5://` and `socks5h://` behave the same.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Socks5 {
+        pub host: String,
+        pub port: u16,
+        pub username: Option<String>,
+        pub password: Option<String>,
+    }
+
+    impl std::fmt::Debug for Socks5 {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Socks5")
+                .field("host", &self.host)
+                .field("port", &self.port)
+                .field("username", &self.username)
+                .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+                .finish()
+        }
+    }
+
+    pub const SOCKS5_DEFAULT_PORT: u16 = 1080;
+
+    fn percent_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    impl Socks5 {
+        /// `None` when `SOCKS5_URL` is unset or unusable (an unusable value disables the proxy
+        /// rather than failing every request).
+        pub fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> Option<Socks5> {
+            // Accept `SOCKS5-URL` style names too (Cloudflare allows dashes in variable names).
+            let var = |name: &str| {
+                get(name)
+                    .or_else(|| get(&name.replace('_', "-")))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            let raw = var("SOCKS5_URL")?;
+            let lower = raw.to_ascii_lowercase();
+            let rest = if let Some(i) = lower.find("://") {
+                if !matches!(&lower[..i], "socks5" | "socks5h") {
+                    return None;
+                }
+                &raw[i + 3..]
+            } else {
+                raw.as_str()
+            };
+            let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let (userinfo, hostport) = match rest.rfind('@') {
+                Some(i) => (Some(&rest[..i]), &rest[i + 1..]),
+                None => (None, rest),
+            };
+            let (mut host, mut port) = if let Some(after) = hostport.strip_prefix('[') {
+                let end = after.find(']')?;
+                let tail = &after[end + 1..];
+                (after[..end].to_string(), tail.strip_prefix(':').map(str::to_string))
+            } else {
+                match hostport.rsplit_once(':') {
+                    Some((h, p)) => (h.to_string(), Some(p.to_string())),
+                    None => (hostport.to_string(), None),
+                }
+            };
+            if let Some(p) = var("SOCKS5_PORT") {
+                port = Some(p);
+            }
+            let port = match port {
+                Some(p) => p.trim().parse::<u16>().ok().filter(|p| *p != 0)?,
+                None => SOCKS5_DEFAULT_PORT,
+            };
+            host = host.trim().to_string();
+            if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            let (mut username, mut password) = match userinfo {
+                Some(u) => match u.split_once(':') {
+                    Some((a, b)) => (Some(percent_decode(a)), Some(percent_decode(b))),
+                    None => (Some(percent_decode(u)), None),
+                },
+                None => (None, None),
+            };
+            if let Some(u) = var("SOCKS5_USERNAME") {
+                username = Some(u);
+            }
+            if let Some(p) = get("SOCKS5_PASSWORD").or_else(|| get("SOCKS5-PASSWORD")) {
+                if !p.is_empty() {
+                    password = Some(p);
+                }
+            }
+            let username = username.filter(|u| !u.is_empty());
+            Some(Socks5 { host, port, username, password })
+        }
     }
 
     impl Default for Config {
@@ -132,6 +248,11 @@ pub mod consts {
                 path_prefix: prefix,
                 debug_stats: get("DEBUG_STATS")
                     .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                    .unwrap_or(false),
+                socks5: Socks5::from_vars(&get),
+                socks5_always: get("SOCKS5_MODE")
+                    .or_else(|| get("SOCKS5-MODE"))
+                    .map(|v| v.trim().eq_ignore_ascii_case("always"))
                     .unwrap_or(false),
             }
         }
@@ -336,6 +457,160 @@ pub mod errors {
         } else {
             REASON_NETWORK_ERROR
         }
+    }
+
+    /// `connect()` refusals that an upstream SOCKS5 proxy can route around: Cloudflare refuses
+    /// its own address space with this text. DNS failures produce the same text, so they also
+    /// take the proxy path (the proxy then answers "host unreachable", mapped to 0x42).
+    pub fn is_cloudflare_refusal(msg: &str) -> bool {
+        let s = msg.to_ascii_lowercase();
+        s.contains("proxy request failed") || s.contains("cannot connect to the specified address")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+/// SOCKS5 client handshake (RFC 1928, username/password auth from RFC 1929) for the optional
+/// upstream proxy that the connect head uses when `connect()` refuses a target.
+pub mod socks5 {
+    use super::consts::*;
+    use super::session::policy;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    /// Method selection: always offer "no auth"; add username/password when configured.
+    pub fn greeting(auth: bool) -> Vec<u8> {
+        if auth {
+            vec![5, 2, 0x00, 0x02]
+        } else {
+            vec![5, 1, 0x00]
+        }
+    }
+
+    pub fn auth_request(user: &str, pass: &str) -> Option<Vec<u8>> {
+        if user.is_empty() || user.len() > 255 || pass.len() > 255 {
+            return None;
+        }
+        let mut v = vec![1, user.len() as u8];
+        v.extend_from_slice(user.as_bytes());
+        v.push(pass.len() as u8);
+        v.extend_from_slice(pass.as_bytes());
+        Some(v)
+    }
+
+    /// CONNECT request. Hostnames go to the proxy unresolved (ATYP 3, i.e. socks5h); IP
+    /// literals use ATYP 1 / 4.
+    pub fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
+        let mut v = vec![5, 1, 0];
+        if let Some(a) = policy::parse_ipv4(host) {
+            v.push(1);
+            v.extend_from_slice(&a);
+        } else if host.contains(':') {
+            v.push(4);
+            for g in policy::parse_ipv6(host)? {
+                v.extend_from_slice(&g.to_be_bytes());
+            }
+        } else {
+            if host.is_empty() || host.len() > 255 {
+                return None;
+            }
+            v.push(3);
+            v.push(host.len() as u8);
+            v.extend_from_slice(host.as_bytes());
+        }
+        v.extend_from_slice(&port.to_be_bytes());
+        Some(v)
+    }
+
+    /// Wisp close reason for a non-zero SOCKS5 reply code.
+    pub fn reply_reason(rep: u8) -> u8 {
+        match rep {
+            0x02 => REASON_BLOCKED,             // not allowed by ruleset
+            0x03 | 0x04 => REASON_UNREACHABLE,  // network / host unreachable
+            0x05 => REASON_REFUSED,             // connection refused
+            0x06 => REASON_TIMEOUT,             // TTL expired
+            0x08 => REASON_INVALID,             // address type not supported
+            _ => REASON_NETWORK_ERROR,          // general failure, command not supported, ...
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Error {
+        /// The proxy refused the target; carries the Wisp close reason.
+        Target(u8),
+        /// The proxy itself failed (I/O, protocol, auth). Logged; the stream gets 0x03.
+        Proxy(&'static str),
+    }
+
+    impl Error {
+        pub fn reason(&self) -> u8 {
+            match self {
+                Error::Target(r) => *r,
+                Error::Proxy(_) => REASON_NETWORK_ERROR,
+            }
+        }
+    }
+
+    fn io(_: std::io::Error) -> Error {
+        Error::Proxy("connection to the proxy failed during the handshake")
+    }
+
+    /// Runs the handshake on an already-open connection to the proxy. On success the stream is
+    /// a raw tunnel to `host:port`.
+    pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+        s: &mut S,
+        proxy: &Socks5,
+        host: &str,
+        port: u16,
+    ) -> Result<(), Error> {
+        let request = connect_request(host, port).ok_or(Error::Target(REASON_INVALID))?;
+        let creds = proxy
+            .username
+            .as_deref()
+            .map(|u| (u, proxy.password.as_deref().unwrap_or("")));
+
+        s.write_all(&greeting(creds.is_some())).await.map_err(io)?;
+        let mut two = [0u8; 2];
+        s.read_exact(&mut two).await.map_err(io)?;
+        if two[0] != 5 {
+            return Err(Error::Proxy("not a SOCKS5 proxy"));
+        }
+        match (two[1], creds) {
+            (0x00, _) => {}
+            (0x02, Some((user, pass))) => {
+                let auth = auth_request(user, pass)
+                    .ok_or(Error::Proxy("SOCKS5 username/password must be 1-255 bytes"))?;
+                s.write_all(&auth).await.map_err(io)?;
+                s.read_exact(&mut two).await.map_err(io)?;
+                if two[1] != 0 {
+                    return Err(Error::Proxy("proxy rejected the SOCKS5 username/password"));
+                }
+            }
+            (0x02, None) => return Err(Error::Proxy("proxy requires SOCKS5_USERNAME/SOCKS5_PASSWORD")),
+            _ => return Err(Error::Proxy("proxy accepted none of the offered auth methods")),
+        }
+
+        s.write_all(&request).await.map_err(io)?;
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await.map_err(io)?;
+        if head[0] != 5 {
+            return Err(Error::Proxy("malformed SOCKS5 reply"));
+        }
+        if head[1] != 0 {
+            return Err(Error::Target(reply_reason(head[1])));
+        }
+        // Skip BND.ADDR + BND.PORT.
+        let rest = match head[3] {
+            1 => 4 + 2,
+            4 => 16 + 2,
+            3 => {
+                let mut len = [0u8; 1];
+                s.read_exact(&mut len).await.map_err(io)?;
+                len[0] as usize + 2
+            }
+            _ => return Err(Error::Proxy("malformed SOCKS5 reply")),
+        };
+        let mut skip = [0u8; 257];
+        s.read_exact(&mut skip[..rest]).await.map_err(io)?;
+        Ok(())
     }
 }
 
@@ -574,7 +849,7 @@ pub mod session {
     use futures_util::future::Either;
     use futures_util::StreamExt;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::rc::Rc;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,6 +910,9 @@ pub mod session {
         pub pool: Pool,
         /// Wakes the main loop to end the session (drain finished or socket failed).
         pub end: Notify,
+        /// Hosts whose direct `connect()` was refused this session; later streams to them go
+        /// straight to the SOCKS5 proxy instead of spending a subrequest on a known refusal.
+        pub proxied_hosts: RefCell<HashSet<Rc<str>>>,
     }
 
     pub async fn run_session(ws: WebSocket, cfg: super::Config) {
@@ -650,6 +928,7 @@ pub mod session {
             streams: RefCell::new(HashMap::new()),
             pool: Pool::new(),
             end: Notify::default(),
+            proxied_hosts: RefCell::new(HashSet::new()),
         });
 
         // 1. The only unsolicited CONTINUE: stream 0 announces Wisp v1 and the per-stream buffer.
@@ -2026,6 +2305,7 @@ pub mod connect_head {
     use super::errors;
     use super::pool::{Job, Token};
     use super::session::{Session, State};
+    use super::socks5;
     use super::util::{now_ms, race, sleep_ms, yield_now};
     use ::worker::{SecureTransport, Socket};
     use futures_util::future::Either;
@@ -2078,40 +2358,118 @@ pub mod connect_head {
         let _ = race(sock.close(), sleep_ms(1_000)).await;
     }
 
-    /// `_token` is held for the socket's whole lifetime and released on every return path.
-    async fn run_job(sess: &Session, job: &Job, _token: Token) {
-        let sid = job.sid;
+    enum Open {
+        Ready(Socket),
+        Failed(String),
+        Cancelled,
+        TimedOut,
+    }
+
+    /// `connect()` is lazy: wait for opened() under the timeout.
+    async fn open(host: &str, port: u16, job: &Job) -> Open {
         let mut sock = match Socket::builder()
             .secure_transport(SecureTransport::Off) // the client's TLS runs end to end
             .allow_half_open(false)
-            .connect(job.host.to_string(), job.port)
+            .connect(host.to_string(), port)
         {
             Ok(s) => s,
-            Err(e) => {
-                fail(sess, sid, &e.to_string());
-                return;
+            Err(e) => return Open::Failed(e.to_string()),
+        };
+        let opened = race(sock.opened(), race(cancelled(job), sleep_ms(CONNECT_TIMEOUT_MS))).await;
+        let out = match opened {
+            Either::Left(Ok(_)) => return Open::Ready(sock),
+            Either::Left(Err(e)) => Open::Failed(e.to_string()),
+            Either::Right(Either::Left(())) => Open::Cancelled,
+            Either::Right(Either::Right(())) => Open::TimedOut,
+        };
+        close_socket(&mut sock).await;
+        out
+    }
+
+    /// Opens a tunnel to the job's target through the SOCKS5 proxy. On failure the stream is
+    /// already closed (or was cancelled) and `None` is returned.
+    async fn open_via_socks5(sess: &Session, job: &Job, proxy: &Socks5) -> Option<Socket> {
+        let sid = job.sid;
+        let started = now_ms();
+        let mut sock = match open(&proxy.host, proxy.port, job).await {
+            Open::Ready(s) => s,
+            Open::Cancelled => return None,
+            Open::TimedOut => {
+                ::worker::console_warn!("[wisp] socks5: proxy did not answer within the connect timeout");
+                sess.close_stream(sid, REASON_TIMEOUT);
+                return None;
+            }
+            Open::Failed(msg) => {
+                if errors::is_subrequest_limit(&msg) {
+                    fail(sess, sid, &msg);
+                } else {
+                    ::worker::console_warn!("[wisp] socks5: cannot reach the proxy: {}", msg);
+                    sess.close_stream(sid, REASON_NETWORK_ERROR);
+                }
+                return None;
             }
         };
-
-        // connect() is lazy: wait for opened() under the timeout.
-        let opened = race(sock.opened(), race(cancelled(job), sleep_ms(CONNECT_TIMEOUT_MS))).await;
-        match opened {
-            Either::Left(Ok(_)) => {}
+        let left = CONNECT_TIMEOUT_MS.saturating_sub(now_ms().saturating_sub(started));
+        let hs = race(
+            socks5::handshake(&mut sock, proxy, &job.host, job.port),
+            race(cancelled(job), sleep_ms(left)),
+        )
+        .await;
+        match hs {
+            Either::Left(Ok(())) => return Some(sock),
             Either::Left(Err(e)) => {
-                fail(sess, sid, &e.to_string());
-                close_socket(&mut sock).await;
-                return;
+                if let socks5::Error::Proxy(why) = e {
+                    ::worker::console_warn!("[wisp] socks5: {}", why);
+                }
+                sess.close_stream(sid, e.reason());
             }
-            Either::Right(Either::Left(())) => {
-                close_socket(&mut sock).await;
-                return;
-            }
-            Either::Right(Either::Right(())) => {
-                sess.close_stream(sid, REASON_TIMEOUT);
-                close_socket(&mut sock).await;
-                return;
-            }
+            Either::Right(Either::Left(())) => {}
+            Either::Right(Either::Right(())) => sess.close_stream(sid, REASON_TIMEOUT),
         }
+        close_socket(&mut sock).await;
+        None
+    }
+
+    /// `_token` is held for the socket's whole lifetime and released on every return path.
+    async fn run_job(sess: &Session, job: &Job, _token: Token) {
+        let sid = job.sid;
+        let proxy = sess.cfg.socks5.as_ref();
+        let known = proxy.is_some()
+            && (sess.cfg.socks5_always || sess.proxied_hosts.borrow().contains(&job.host));
+
+        let mut sock = if let (true, Some(proxy)) = (known, proxy) {
+            // The subrequest reserved by `run` pays for the proxy connection.
+            match open_via_socks5(sess, job, proxy).await {
+                Some(s) => s,
+                None => return,
+            }
+        } else {
+            match open(&job.host, job.port, job).await {
+                Open::Ready(s) => s,
+                Open::Cancelled => return,
+                Open::TimedOut => {
+                    sess.close_stream(sid, REASON_TIMEOUT);
+                    return;
+                }
+                Open::Failed(msg) => {
+                    let Some(proxy) = proxy.filter(|_| errors::is_cloudflare_refusal(&msg)) else {
+                        fail(sess, sid, &msg);
+                        return;
+                    };
+                    // Refused by Cloudflare: retry through the proxy (one more subrequest).
+                    if !sess.limits.reserve() {
+                        sess.close_stream(sid, REASON_THROTTLED);
+                        return;
+                    }
+                    let sock = match open_via_socks5(sess, job, proxy).await {
+                        Some(s) => s,
+                        None => return,
+                    };
+                    sess.proxied_hosts.borrow_mut().insert(job.host.clone());
+                    sock
+                }
+            }
+        };
 
         if !job.replay.is_empty() && sock.write_all(&job.replay).await.is_err() {
             sess.close_stream(sid, REASON_NETWORK_ERROR);
@@ -2394,5 +2752,165 @@ mod tests {
         let d = super::Config::default();
         assert_eq!((d.fetch_heads, d.connect_heads, d.buffer_packets, d.subrequest_soft), (4, 2, 128, 47));
         assert_eq!(d.path_prefix, "/");
+    }
+
+    #[test]
+    fn socks5_config() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        // Not configured.
+        assert_eq!(super::Config::default().socks5, None);
+        assert!(!super::Config::default().socks5_always);
+        // Full URL, credentials percent-decoded.
+        let c = super::Config::from_vars(vars(&[(
+            "SOCKS5_URL",
+            "socks5h://user-my_username:p%40ss@dc.example.net:8000",
+        )]));
+        let p = c.socks5.unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("dc.example.net", 8000));
+        assert_eq!(p.username.as_deref(), Some("user-my_username"));
+        assert_eq!(p.password.as_deref(), Some("p@ss"));
+        assert!(!format!("{:?}", p).contains("p@ss"), "Debug must not print the password");
+        // Separate variables override the URL's parts; dashed names work too.
+        let c = super::Config::from_vars(vars(&[
+            ("SOCKS5-URL", "socks5://old:old@proxy.example.net:1111"),
+            ("SOCKS5-PORT", "9050"),
+            ("SOCKS5_USERNAME", "u"),
+            ("SOCKS5_PASSWORD", "secret"),
+            ("SOCKS5_MODE", "Always"),
+        ]));
+        assert!(c.socks5_always);
+        let p = c.socks5.unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("proxy.example.net", 9050));
+        assert_eq!((p.username.as_deref(), p.password.as_deref()), (Some("u"), Some("secret")));
+        // Bare host gets the default port; IPv6 literal in brackets.
+        let p = super::Config::from_vars(vars(&[("SOCKS5_URL", "proxy.example.net")])).socks5.unwrap();
+        assert_eq!((p.port, p.username), (SOCKS5_DEFAULT_PORT, None));
+        let p = super::Config::from_vars(vars(&[("SOCKS5_URL", "socks5://[2001:db8::1]:1081")])).socks5.unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("2001:db8::1", 1081));
+        // Unusable values disable the proxy instead of failing requests.
+        for bad in ["http://proxy.example.net:8080", "proxy.example.net:0", "proxy.example.net:99999", "   "] {
+            let pairs: &'static [(&'static str, &'static str)] =
+                Box::leak(vec![("SOCKS5_URL", bad)].into_boxed_slice());
+            assert_eq!(super::Config::from_vars(vars(pairs)).socks5, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn socks5_requests() {
+        use super::socks5::*;
+        assert_eq!(greeting(false), vec![5, 1, 0]);
+        assert_eq!(greeting(true), vec![5, 2, 0, 2]);
+        assert_eq!(auth_request("ab", "xyz").unwrap(), vec![1, 2, b'a', b'b', 3, b'x', b'y', b'z']);
+        assert!(auth_request("", "x").is_none());
+        assert!(auth_request(&"a".repeat(256), "x").is_none());
+        let mut want = vec![5, 1, 0, 3, 11];
+        want.extend_from_slice(b"example.com");
+        want.extend_from_slice(&[0x01, 0xbb]);
+        assert_eq!(connect_request("example.com", 443).unwrap(), want);
+        assert_eq!(connect_request("1.2.3.4", 80).unwrap(), vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
+        let v6 = connect_request("2001:db8::1", 443).unwrap();
+        assert_eq!((v6[3], v6.len(), v6[4], v6[5], v6[19]), (4, 22, 0x20, 0x01, 1));
+        assert_eq!(reply_reason(0x02), REASON_BLOCKED);
+        assert_eq!(reply_reason(0x04), REASON_UNREACHABLE);
+        assert_eq!(reply_reason(0x05), REASON_REFUSED);
+        assert_eq!(reply_reason(0x01), REASON_NETWORK_ERROR);
+    }
+
+    /// In-memory stand-in for the proxy socket: reads come from a script, writes are recorded.
+    struct FakeProxy {
+        script: Vec<u8>,
+        pos: usize,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncRead for FakeProxy {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let n = buf.remaining().min(self.script.len() - self.pos);
+            let start = self.pos;
+            buf.put_slice(&self.script[start..start + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(())) // n == 0 is EOF
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FakeProxy {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The fake never returns Pending, so one poll finishes the handshake.
+    fn run_handshake(script: &[u8], user: Option<&str>, host: &str) -> (Result<(), super::socks5::Error>, Vec<u8>) {
+        use std::future::Future;
+        let proxy = Socks5 {
+            host: "proxy".into(),
+            port: 1080,
+            username: user.map(str::to_string),
+            password: user.map(|_| "pw".to_string()),
+        };
+        let mut fake = FakeProxy { script: script.to_vec(), pos: 0, written: Vec::new() };
+        let r = {
+            let mut fut = std::pin::pin!(super::socks5::handshake(&mut fake, &proxy, host, 443));
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+            let std::task::Poll::Ready(r) = fut.as_mut().poll(&mut cx) else { panic!("handshake pended") };
+            r
+        };
+        assert_eq!(fake.pos, fake.script.len(), "handshake must consume exactly the reply");
+        (r, fake.written)
+    }
+
+    #[test]
+    fn socks5_handshake() {
+        use super::socks5::Error;
+        // No auth, IPv4 bound address.
+        let (r, w) = run_handshake(&[5, 0, 5, 0, 0, 1, 9, 9, 9, 9, 0, 1], None, "example.com");
+        assert_eq!(r, Ok(()));
+        let mut want = vec![5, 1, 0, 5, 1, 0, 3, 11];
+        want.extend_from_slice(b"example.com");
+        want.extend_from_slice(&[0x01, 0xbb]);
+        assert_eq!(w, want);
+        // Username/password, domain-name bound address.
+        let (r, w) = run_handshake(&[5, 2, 1, 0, 5, 0, 0, 3, 3, b'a', b'b', b'c', 0, 1], Some("me"), "1.2.3.4");
+        assert_eq!(r, Ok(()));
+        assert_eq!(w, vec![5, 2, 0, 2, 1, 2, b'm', b'e', 2, b'p', b'w', 5, 1, 0, 1, 1, 2, 3, 4, 0x01, 0xbb]);
+        // Credentials rejected.
+        let (r, _) = run_handshake(&[5, 2, 1, 1], Some("me"), "example.com");
+        assert!(matches!(r, Err(Error::Proxy(_))));
+        // Proxy wants auth that isn't configured / accepts nothing offered.
+        assert!(matches!(run_handshake(&[5, 2], None, "example.com").0, Err(Error::Proxy(_))));
+        assert!(matches!(run_handshake(&[5, 0xff], None, "example.com").0, Err(Error::Proxy(_))));
+        // Target refused / unreachable through the proxy.
+        assert_eq!(run_handshake(&[5, 0, 5, 5, 0, 1], None, "example.com").0, Err(Error::Target(REASON_REFUSED)));
+        assert_eq!(run_handshake(&[5, 0, 5, 4, 0, 1], None, "example.com").0, Err(Error::Target(REASON_UNREACHABLE)));
+        // Not SOCKS5 / truncated.
+        assert!(matches!(run_handshake(b"HT", None, "example.com").0, Err(Error::Proxy(_))));
+        assert!(matches!(run_handshake(&[5, 0, 5, 0], None, "example.com").0, Err(Error::Proxy(_))));
+    }
+
+    #[test]
+    fn cloudflare_refusal_detection() {
+        assert!(errors::is_cloudflare_refusal(
+            "proxy request failed, cannot connect to the specified address"
+        ));
+        assert!(!errors::is_cloudflare_refusal("connect ECONNREFUSED: connection refused"));
+        assert!(!errors::is_cloudflare_refusal("Too many subrequests."));
+        assert!(!errors::is_cloudflare_refusal("Network connection lost."));
     }
 }

@@ -91,9 +91,11 @@ await R.test("HTTPS 10 MB download via passthrough (proof.ovh.net)", async () =>
 await R.test("HTTPS to a Cloudflare-fronted host (www.cloudflare.com)", async () => {
   try {
     const r = await request("https://www.cloudflare.com/", { ms: 25000 });
+    if (process.env.WISP_SOCKS5) return `status ${r.status} through the SOCKS5 upstream`;
     if (MODE === "prod") throw new Error("expected failure in production, got " + r.status);
     return `local dev: status ${r.status} (production is expected to fail)`;
   } catch (e) {
+    if (process.env.WISP_SOCKS5) throw new Error("WISP_SOCKS5 is set, expected success: " + e.message);
     if (MODE !== "prod") return `local dev: failed (${String(e.message).slice(0, 80)})`;
     assert(!/timed out/.test(e.message), "should fail fast, not hang: " + e.message);
     return "failed cleanly as documented: " + String(e.message).slice(0, 90);

@@ -19,6 +19,10 @@ SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
+# Optional SOCKS5 upstream for targets connect() refuses (Cloudflare-fronted sites). Never put
+# credentials here; use `wrangler secret put SOCKS5_URL` / `SOCKS5_USERNAME` / `SOCKS5_PASSWORD`.
+# SOCKS5_PORT = "1080"        # overrides the port in SOCKS5_URL
+# SOCKS5_MODE = "fallback"    # or "always": send every raw-TCP stream through the proxy
 
 [previews.vars]
 FETCH_HEADS = "4"             # 1-4

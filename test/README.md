@@ -33,3 +33,19 @@ Locally, `run.mjs dev` sets `DEBUG_STATS=1` (one stats line per session in the w
 `CPU_UNITS_SOFT`, because local workerd has no CPU limit. Local runs accept wrangler's self-signed
 certificate. Production runs verify TLS. In local mode, HTTPS to Cloudflare-fronted hosts succeeds, because
 local `connect()` isn't restricted. In production it must fail with a mapped CLOSE.
+
+## SOCKS5 upstream (`socks5-e2e.mjs`)
+
+`socks5-server.mjs` is a minimal SOCKS5 server (CONNECT, username/password) that records every CONNECT.
+`socks5-e2e.mjs` checks the Worker's optional SOCKS5 upstream:
+
+```sh
+node socks5-e2e.mjs                                  # local: starts the test proxy and wrangler dev on :8788
+WISP_URL=wss://<worker>/ node socks5-e2e.mjs         # remote: the Worker must have SOCKS5_URL etc. set
+WISP_SOCKS5=1 WISP_URL=wss://<worker>/ node run.mjs prod   # regression suites, expecting Cloudflare hosts to work
+```
+
+Locally it runs with `SOCKS5_MODE=always`, because local `connect()` never refuses Cloudflare addresses, so the
+fallback trigger itself can only be exercised in production. It covers HTTPS to Cloudflare-fronted hosts
+through the proxy (hostname sent unresolved, credentials used), plain HTTP staying on `fetch()`, raw TLS through
+the proxy, proxy refusals mapped to `0x44`/`0x48`/`0x42`, and rejected credentials mapped to `0x03`.
