@@ -78,7 +78,7 @@ echoed. The server sends at most one CLOSE per stream and no DATA after it.
 | `0x43` | Socket open timeout (10 s) or queue wait timeout (15 s) |
 | `0x44` | Connection refused |
 | `0x47` | Idle: no traffic either way for 60 s (5 s for raw streams while other raw streams are waiting for a head) |
-| `0x48` | UDP requested, policy block, or `connect()` refused the address (Cloudflare ranges, loops) |
+| `0x48` | UDP requested, policy block, or `connect()` refused the address (Cloudflare ranges, loops) with no SOCKS5 upstream configured |
 | `0x49` | Queue full, window overrun, subrequest or CPU budget drain |
 
 `0x01` is avoided and `0x81` is client-only.
@@ -103,8 +103,16 @@ echoed. The server sends at most one CLOSE per stream and no DATA after it.
 
 **HTTPS to Cloudflare-fronted sites fails in production.** `connect()` may not open sockets to
 Cloudflare's own IP ranges, and the client's TLS can't be turned into a `fetch()`. Such streams end with
-CLOSE `0x48` (or `0x44`/`0x42`, depending on the runtime's error text). HTTPS to other hosts works. Nothing
-on the server side can fix this.
+CLOSE `0x48` (or `0x44`/`0x42`, depending on the runtime's error text). HTTPS to other hosts works.
+
+**Optional SOCKS5 upstream.** With `SOCKS5_URL` set, a raw stream whose `connect()` is refused with
+Cloudflare's "proxy request failed, cannot connect to the specified address" error (also returned for DNS
+failures) is retried through the SOCKS5 proxy (RFC 1928 CONNECT with the hostname unresolved, optional
+RFC 1929 username/password). The bytes are unchanged and the client's TLS stays end to end. Proxy replies
+map to: `0x02` → `0x48`, `0x03`/`0x04` → `0x42`, `0x05` → `0x44`, `0x06` → `0x43`, `0x08` → `0x41`, other
+failures → `0x03`. A failure of the proxy itself (unreachable, bad reply, rejected credentials) is `0x03`.
+`SOCKS5_MODE=always` sends every raw stream through the proxy. Plain-HTTP streams served with `fetch()`
+never use it.
 
 ## 5. Limits (per WebSocket session)
 

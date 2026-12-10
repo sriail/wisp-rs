@@ -37,7 +37,8 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 1. **HTTPS to Cloudflare-fronted sites does not work.** epoxy-tls and libcurl.js do TLS in the client, so
    the Worker must open a raw socket, and `connect()` refuses Cloudflare's own IP ranges. Those streams end
-   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker.
+   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker alone, but an
+   optional **SOCKS5 upstream** (below) routes those streams through a proxy outside Cloudflare.
    
 3. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
    each raw connection counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
@@ -88,6 +89,34 @@ build command that pins an old worker-build (for example `cargo install --locked
 | `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
 | `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
 | `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark) |
+| `SOCKS5_URL` | unset | SOCKS5 upstream: `host`, `host:port` or `socks5h://user:pass@host:port` (see below) |
+| `SOCKS5_PORT` | 1080 | overrides the port in `SOCKS5_URL` |
+| `SOCKS5_USERNAME` / `SOCKS5_PASSWORD` | unset | proxy credentials (override any in the URL) |
+| `SOCKS5_MODE` | `fallback` | `fallback`: use the proxy only when `connect()` refuses a target. `always`: every raw stream |
+
+### SOCKS5 upstream (optional)
+
+When `connect()` refuses a target (Cloudflare's own IP ranges, so most Cloudflare-fronted sites), the
+connect head retries the stream through a SOCKS5 proxy. The client's TLS still runs end to end: the proxy
+and the Worker only see encrypted bytes. The hostname is sent to the proxy unresolved (`socks5h`), so
+`socks5://` and `socks5h://` behave the same. A refused host is remembered for the rest of the session, so
+later streams to it go straight to the proxy. Plain HTTP on port 80 keeps using `fetch()` and is not proxied.
+
+Keep credentials out of `wrangler.toml`; store them as secrets (dashes such as `SOCKS5-URL` also work):
+
+```sh
+npx --prefix test wrangler secret put SOCKS5_URL        # e.g. socks5h://proxy.example.net:1080
+npx --prefix test wrangler secret put SOCKS5_USERNAME
+npx --prefix test wrangler secret put SOCKS5_PASSWORD
+```
+
+Costs and caveats: a refused-then-proxied stream spends **two** subrequests (one for a host already known
+to need the proxy). SOCKS5 itself is unencrypted, so the proxy credentials cross the network in clear text
+to the proxy. The proxy must not be on Cloudflare's network. Its own failures (unreachable, bad
+credentials) close the stream with `0x03` and log a `[wisp] socks5:` warning. Its refusals map to Wisp
+reasons: refused `0x44`, host/network unreachable `0x42`, not allowed `0x48`, TTL expired `0x43`. DNS
+failures produce the same `connect()` error as Cloudflare refusals, so they also go to the proxy, which
+reports them as unreachable (`0x42`).
 
 ## Client compatibility
 
@@ -100,6 +129,6 @@ build command that pins an old worker-build (for example `cargo install --locked
 
 `test/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
 `@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See [test/README.md](./test/README.md).
-`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits).
+`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits, SOCKS5).
 
 Developed by Sriail
