@@ -38,6 +38,9 @@ node run.mjs dev-socks5          # terminal 1: wrangler dev with SOCKS5_URL poin
 node run.mjs socks5              # terminal 2: the SOCKS5 fallback suite
 ```
 
+Against a deployed Worker that has `SOCKS5_URL` set, add `WISP_SOCKS5=1`. The Cloudflare-fronted tests then
+expect success through the proxy instead of the documented `0x48` failure.
+
 Options: `--quick` skips the long transfers and the drain tests; `--only=<text>` runs only the tests whose
 name contains `<text>`.
 
