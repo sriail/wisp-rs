@@ -22,6 +22,9 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
   `connect()`.
   
 * **Other ports** go raw over `connect()`. The server never adds or removes TLS for security.
+
+* **Optional SOCKS5 fallback:** with `SOCKS5_URL` set, a raw stream whose direct `connect()` is
+  *rejected* is retried once through a SOCKS5 proxy. See [SOCKS5 fallback](#socks5-fallback).
   
 * **Per session:** 4 fetch heads and 2 connect heads share the platform's 6 connection tokens. Extra work
   waits in bounded queues instead of failing.
@@ -37,7 +40,8 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 1. **HTTPS to Cloudflare-fronted sites does not work.** epoxy-tls and libcurl.js do TLS in the client, so
    the Worker must open a raw socket, and `connect()` refuses Cloudflare's own IP ranges. Those streams end
-   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker.
+   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. The Worker can't fix this itself, but with
+   [`SOCKS5_URL`](#socks5-fallback) set those streams are retried through your SOCKS5 proxy.
    
 3. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
    each raw connection counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
@@ -87,7 +91,34 @@ build command that pins an old worker-build (for example `cargo install --locked
 | `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
 | `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
 | `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
-| `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark) |
+| `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark, SOCKS5 fallbacks) |
+| `SOCKS5_URL` | unset | `socks5h://[USER:PASSWORD@]HOST[:PORT]` used only when a direct `connect()` is rejected. It holds credentials, so set it with `wrangler secret put SOCKS5_URL` |
+
+### SOCKS5 fallback
+
+`SOCKS5_URL` (for example `socks5h://user:p%40ss@proxy.example.com:1080`) adds a fallback for raw
+streams. It is never the first choice:
+
+1. Every raw stream (the client's TLS on 443, non-HTTP on 80, every other port) first tries a direct
+   `connect()`, as without the variable.
+2. Only if that attempt is **rejected** (mapped to `0x48` blocked or `0x44` refused, which is what
+   Cloudflare's own IP ranges produce) is the same stream retried once through the proxy, with
+   RFC 1929 username/password auth when the URL has credentials. Timeouts, DNS failures and policy
+   blocks are never retried, and private/loopback destinations never reach the proxy.
+3. The proxy connection is one more subrequest. If the session's budget is gone, the stream closes
+   with the original reason.
+
+Details:
+
+* Hostnames are always sent to the proxy to resolve (Workers has no local DNS), so `socks5://` behaves
+  like `socks5h://`. Percent-encode reserved characters in the user name and password. The port
+  defaults to 1080. IPv6 proxies go in brackets.
+* Proxy failures map to Wisp CLOSE reasons: refused `0x44`, unreachable `0x42`, not allowed `0x48`,
+  TTL expired `0x43`. Login failure and anything else map to `0x03`.
+* A `SOCKS5_URL` that is set but malformed makes every request fail with `500 Proxy misconfigured.`, so
+  a broken secret is noticed at once. Its value is never logged.
+* Plain HTTP on ports 80/443 is still served by `fetch()`, which already reaches Cloudflare-fronted
+  sites, and never uses the proxy.
 
 ## Client compatibility
 
@@ -100,6 +131,7 @@ build command that pins an old worker-build (for example `cargo install --locked
 
 `test/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
 `@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See [test/README.md](./test/README.md).
-`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits).
+`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits, SOCKS5
+URL parsing and handshake).
 
 Developed by Sriail

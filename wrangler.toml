@@ -19,6 +19,8 @@ SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
+# SOCKS5_URL (optional): socks5h://USER:PASSWORD@HOST:PORT, used only when a direct connect() is
+# rejected. It holds credentials: set it with `wrangler secret put SOCKS5_URL`, never here.
 
 [previews.vars]
 FETCH_HEADS = "4"             # 1-4

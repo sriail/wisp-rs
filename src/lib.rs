@@ -33,6 +33,13 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             .map(|v| v.to_string())
     });
 
+    // A variable that is set but unusable (e.g. a malformed SOCKS5_URL) refuses service instead
+    // of silently running without it. The reason is logged; the value never is.
+    if let Some(why) = cfg.config_error {
+        ::worker::console_error!("[wisp] configuration error: {}", why);
+        return plain(500, "Proxy misconfigured.\n", false);
+    }
+
     let url = req.url()?;
     // wss:// only. Cloudflare terminates TLS; plain http is never upgraded.
     if url.scheme() != "https" {
