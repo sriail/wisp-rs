@@ -18,6 +18,10 @@ httparse = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 console_error_panic_hook = "0.1"
 
+[dev-dependencies]
+# Host-side unit tests drive the SOCKS5 handshake over an in-memory duplex pipe.
+tokio = { version = "1", default-features = false, features = ["io-util", "rt", "macros"] }
+
 [profile.release]
 opt-level = "s"
 lto = true

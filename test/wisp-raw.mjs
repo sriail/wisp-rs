@@ -172,6 +172,11 @@ await R.test("TLS to a Cloudflare-fronted host (www.cloudflare.com)", async () =
   });
   const reason = s.stream(1).closed;
   s.end();
+  if (process.env.WISP_SOCKS5) {
+    // The Worker has SOCKS5_URL set: the rejected direct connect is retried through the proxy.
+    eq(outcome, "connected", "TLS via SOCKS5 fallback");
+    return "connected via SOCKS5 fallback";
+  }
   if (MODE === "prod") {
     assert(outcome !== "connected", "expected Cloudflare-fronted TLS to fail in production");
     assert([0x48, 0x44, 0x42, 0x03].includes(reason), "mapped close reason, got " + hex(reason));

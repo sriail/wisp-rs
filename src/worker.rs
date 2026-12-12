@@ -1,7 +1,7 @@
 //! Wisp v1.2 (TCP-only) server engine for Cloudflare Workers — PORTING.md §6.
 //!
 //! Everything lives in this file as inline modules:
-//! `consts` · `util` · `codec` · `errors` · `limits` · `pool` · `sniff` · `session` ·
+//! `consts` · `util` · `codec` · `errors` · `socks5` · `limits` · `pool` · `sniff` · `session` ·
 //! `fetch_head` (`http_in`, `http_out`) · `connect_head`.
 //!
 //! Design summary:
@@ -96,6 +96,11 @@ pub mod consts {
         /// `DEBUG_STATS=1`: log one stats line per session (subrequests, CPU units, token
         /// high-water mark). Off by default to keep logging minimal.
         pub debug_stats: bool,
+        /// `SOCKS5_URL`: upstream proxy used only when a direct `connect()` is rejected.
+        pub socks5: Option<super::socks5::ProxyConfig>,
+        /// Set when a variable is present but unusable; the Worker then refuses every upgrade
+        /// instead of silently running without it. Never contains the variable's value.
+        pub config_error: Option<&'static str>,
     }
 
     impl Default for Config {
@@ -119,6 +124,13 @@ pub mod consts {
             if !prefix.ends_with('/') {
                 prefix.push('/');
             }
+            let (socks5, config_error) = match get("SOCKS5_URL").filter(|s| !s.trim().is_empty()) {
+                None => (None, None),
+                Some(url) => match super::socks5::parse_url(&url) {
+                    Ok(p) => (Some(p), None),
+                    Err(why) => (None, Some(why)),
+                },
+            };
             Config {
                 fetch_heads: num(get("FETCH_HEADS")).unwrap_or(FETCH_HEADS).clamp(1, 4),
                 connect_heads: num(get("CONNECT_HEADS")).unwrap_or(CONNECT_HEADS).clamp(1, 3),
@@ -133,6 +145,8 @@ pub mod consts {
                 debug_stats: get("DEBUG_STATS")
                     .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
                     .unwrap_or(false),
+                socks5,
+                config_error,
             }
         }
     }
@@ -336,6 +350,230 @@ pub mod errors {
         } else {
             REASON_NETWORK_ERROR
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+/// SOCKS5 client (RFC 1928, RFC 1929 username/password) for the `SOCKS5_URL` fallback.
+///
+/// A raw stream always tries a direct `connect()` first. Only when the runtime *rejects* that
+/// attempt (mapped to 0x48 or 0x44, which is what Cloudflare's own IP ranges produce) is the same
+/// stream retried through the proxy. Workers has no local resolver, so hostnames are always sent
+/// to the proxy (ATYP 0x03): `socks5://` behaves like `socks5h://`.
+pub mod socks5 {
+    use super::consts::*;
+    use super::session::policy::{parse_ipv4, parse_ipv6};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    pub const VERSION: u8 = 0x05;
+    pub const METHOD_NONE: u8 = 0x00;
+    pub const METHOD_USERPASS: u8 = 0x02;
+    pub const CMD_CONNECT: u8 = 0x01;
+    pub const ATYP_V4: u8 = 0x01;
+    pub const ATYP_DOMAIN: u8 = 0x03;
+    pub const ATYP_V6: u8 = 0x04;
+    pub const DEFAULT_PORT: u16 = 1080;
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct ProxyConfig {
+        pub host: String,
+        pub port: u16,
+        /// Percent-decoded (username, password).
+        pub auth: Option<(Vec<u8>, Vec<u8>)>,
+    }
+
+    /// Never prints credentials.
+    impl std::fmt::Debug for ProxyConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ProxyConfig")
+                .field("host", &self.host)
+                .field("port", &self.port)
+                .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
+                .finish()
+        }
+    }
+
+    fn percent_decode(s: &str) -> Result<Vec<u8>, &'static str> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                let hex = b.get(i + 1..i + 3).ok_or("bad percent-encoding")?;
+                let hex = std::str::from_utf8(hex).map_err(|_| "bad percent-encoding")?;
+                out.push(u8::from_str_radix(hex, 16).map_err(|_| "bad percent-encoding")?);
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `socks5h://[user[:password]@]host[:port][/]` (also `socks5://`; IPv6 hosts in brackets).
+    pub fn parse_url(raw: &str) -> Result<ProxyConfig, &'static str> {
+        let raw = raw.trim();
+        let (scheme, rest) = raw.split_once("://").ok_or("missing scheme")?;
+        if !scheme.eq_ignore_ascii_case("socks5") && !scheme.eq_ignore_ascii_case("socks5h") {
+            return Err("unsupported scheme");
+        }
+        // The password may contain '@' or '/' unencoded: the host part follows the last '@'.
+        let (userinfo, hostport) = match rest.rfind('@') {
+            Some(i) => (Some(&rest[..i]), &rest[i + 1..]),
+            None => (None, rest),
+        };
+        let hostport = hostport.strip_suffix('/').unwrap_or(hostport);
+        if hostport.contains(['/', '?', '#']) {
+            return Err("unexpected path or query");
+        }
+        let (host, port) = if let Some(r) = hostport.strip_prefix('[') {
+            let (h, after) = r.split_once(']').ok_or("unterminated IPv6 host")?;
+            if parse_ipv6(h).is_none() {
+                return Err("bad host");
+            }
+            let port = match after {
+                "" => None,
+                p => Some(p.strip_prefix(':').ok_or("bad port")?),
+            };
+            (h, port)
+        } else {
+            match hostport.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (hostport, None),
+            }
+        };
+        let bad_char = host.chars().any(|c| c.is_whitespace() || c.is_control() || c == '[' || c == ']');
+        if host.is_empty() || bad_char || (host.contains(':') && parse_ipv6(host).is_none()) {
+            return Err("bad host");
+        }
+        let port = match port {
+            None => DEFAULT_PORT,
+            Some(p) => match p.parse::<u16>() {
+                Ok(n) if n != 0 => n,
+                _ => return Err("bad port"),
+            },
+        };
+        let auth = match userinfo {
+            None => None,
+            Some(ui) => {
+                let (u, p) = ui.split_once(':').unwrap_or((ui, ""));
+                let (u, p) = (percent_decode(u)?, percent_decode(p)?);
+                if u.is_empty() || u.len() > 255 || p.len() > 255 {
+                    return Err("username/password must be 1-255 bytes");
+                }
+                Some((u, p))
+            }
+        };
+        Ok(ProxyConfig { host: host.to_string(), port, auth })
+    }
+
+    /// Method negotiation: offer exactly the one method the config can satisfy.
+    pub fn greeting(has_auth: bool) -> [u8; 3] {
+        [VERSION, 1, if has_auth { METHOD_USERPASS } else { METHOD_NONE }]
+    }
+
+    /// RFC 1929 sub-negotiation request.
+    pub fn auth_request(user: &[u8], pass: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(3 + user.len() + pass.len());
+        v.push(0x01);
+        v.push(user.len() as u8);
+        v.extend_from_slice(user);
+        v.push(pass.len() as u8);
+        v.extend_from_slice(pass);
+        v
+    }
+
+    /// CONNECT request for a normalized Wisp destination (no brackets).
+    pub fn connect_request(host: &str, port: u16) -> Result<Vec<u8>, u8> {
+        let mut v = vec![VERSION, CMD_CONNECT, 0x00];
+        if let Some(o) = parse_ipv4(host) {
+            v.push(ATYP_V4);
+            v.extend_from_slice(&o);
+        } else if host.contains(':') {
+            let g = parse_ipv6(host).ok_or(REASON_INVALID)?;
+            v.push(ATYP_V6);
+            for x in g {
+                v.extend_from_slice(&x.to_be_bytes());
+            }
+        } else {
+            if host.is_empty() || host.len() > 255 {
+                return Err(REASON_INVALID);
+            }
+            v.push(ATYP_DOMAIN);
+            v.push(host.len() as u8);
+            v.extend_from_slice(host.as_bytes());
+        }
+        v.extend_from_slice(&port.to_be_bytes());
+        Ok(v)
+    }
+
+    /// SOCKS5 REP → Wisp close reason.
+    pub fn reply_reason(rep: u8) -> u8 {
+        match rep {
+            0x02 => REASON_BLOCKED,             // not allowed by ruleset
+            0x03 | 0x04 => REASON_UNREACHABLE, // network / host unreachable
+            0x05 => REASON_REFUSED,             // connection refused
+            0x06 => REASON_TIMEOUT,             // TTL expired
+            _ => REASON_NETWORK_ERROR,          // general failure, unsupported, unknown
+        }
+    }
+
+    /// Which direct-`connect()` failures are retried through the proxy.
+    pub fn should_fallback(reason: u8) -> bool {
+        reason == REASON_BLOCKED || reason == REASON_REFUSED
+    }
+
+    /// Runs the client side of the handshake on an open socket to the proxy. On success the
+    /// socket carries the destination's bytes; nothing past the CONNECT reply has been read.
+    /// `Err` is the Wisp close reason to send.
+    pub async fn handshake<S>(s: &mut S, cfg: &ProxyConfig, host: &str, port: u16) -> Result<(), u8>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let req = connect_request(host, port)?;
+        let io = |_| REASON_NETWORK_ERROR;
+
+        s.write_all(&greeting(cfg.auth.is_some())).await.map_err(io)?;
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await.map_err(io)?;
+        let want = if cfg.auth.is_some() { METHOD_USERPASS } else { METHOD_NONE };
+        if m[0] != VERSION || m[1] != want {
+            return Err(REASON_NETWORK_ERROR); // incl. 0xFF "no acceptable methods"
+        }
+
+        if let Some((user, pass)) = &cfg.auth {
+            s.write_all(&auth_request(user, pass)).await.map_err(io)?;
+            let mut a = [0u8; 2];
+            s.read_exact(&mut a).await.map_err(io)?;
+            if a[1] != 0x00 {
+                return Err(REASON_NETWORK_ERROR); // authentication failed
+            }
+        }
+
+        s.write_all(&req).await.map_err(io)?;
+        let mut h = [0u8; 4];
+        s.read_exact(&mut h).await.map_err(io)?;
+        if h[0] != VERSION {
+            return Err(REASON_NETWORK_ERROR);
+        }
+        if h[1] != 0x00 {
+            return Err(reply_reason(h[1]));
+        }
+        // Consume exactly BND.ADDR + BND.PORT so relayed bytes stay unread.
+        let addr_len = match h[3] {
+            ATYP_V4 => 4,
+            ATYP_V6 => 16,
+            ATYP_DOMAIN => {
+                let mut l = [0u8; 1];
+                s.read_exact(&mut l).await.map_err(io)?;
+                l[0] as usize
+            }
+            _ => return Err(REASON_NETWORK_ERROR),
+        };
+        let mut rest = vec![0u8; addr_len + 2];
+        s.read_exact(&mut rest).await.map_err(io)?;
+        Ok(())
     }
 }
 
@@ -574,7 +812,7 @@ pub mod session {
     use futures_util::future::Either;
     use futures_util::StreamExt;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::rc::Rc;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,6 +873,12 @@ pub mod session {
         pub pool: Pool,
         /// Wakes the main loop to end the session (drain finished or socket failed).
         pub end: Notify,
+        /// Raw streams opened through `SOCKS5_URL` (after a rejection, or straight away for a
+        /// host already rejected in this session).
+        pub socks5_fallbacks: Cell<u32>,
+        /// Hosts whose direct `connect()` was rejected in this session. Later streams to them go
+        /// straight to the proxy instead of spending a subrequest on a doomed direct attempt.
+        pub proxied_hosts: RefCell<HashSet<Rc<str>>>,
     }
 
     pub async fn run_session(ws: WebSocket, cfg: super::Config) {
@@ -650,6 +894,8 @@ pub mod session {
             streams: RefCell::new(HashMap::new()),
             pool: Pool::new(),
             end: Notify::default(),
+            socks5_fallbacks: Cell::new(0),
+            proxied_hosts: RefCell::new(HashSet::new()),
         });
 
         // 1. The only unsolicited CONTINUE: stream 0 announces Wisp v1 and the per-stream buffer.
@@ -714,12 +960,13 @@ pub mod session {
         }
         if cfg!(debug_assertions) || sess.cfg.debug_stats {
             ::worker::console_log!(
-                "[wisp] session end ({}): subrequests={} cpu_units={} token_high_water={} drained={}",
+                "[wisp] session end ({}): subrequests={} cpu_units={} token_high_water={} drained={} socks5_fallbacks={}",
                 exit,
                 sess.limits.used(),
                 sess.limits.cpu(),
                 sess.pool.high_water(),
-                sess.limits.draining()
+                sess.limits.draining(),
+                sess.socks5_fallbacks.get()
             );
         }
     }
@@ -2026,6 +2273,7 @@ pub mod connect_head {
     use super::errors;
     use super::pool::{Job, Token};
     use super::session::{Session, State};
+    use super::socks5;
     use super::util::{now_ms, race, sleep_ms, yield_now};
     use ::worker::{SecureTransport, Socket};
     use futures_util::future::Either;
@@ -2078,40 +2326,98 @@ pub mod connect_head {
         let _ = race(sock.close(), sleep_ms(1_000)).await;
     }
 
+    /// Why opening a socket failed. The socket, if any, is already closed.
+    enum Fail {
+        /// Close the stream with this reason.
+        Reason(u8),
+        /// The stream was closed meanwhile: close silently.
+        Cancelled,
+        Timeout,
+    }
+
+    /// Maps a runtime error string to a close reason; starts the drain on subrequest exhaustion.
+    fn runtime_error(sess: &Session, msg: &str) -> Fail {
+        if errors::is_subrequest_limit(msg) {
+            sess.limits.start_drain("subrequest budget exhausted");
+        }
+        Fail::Reason(errors::map(msg))
+    }
+
+    /// `connect()` to `host:port` and wait for `opened()` until `deadline`.
+    async fn open(sess: &Session, job: &Job, host: &str, port: u16, deadline: u64) -> Result<Socket, Fail> {
+        let mut sock = Socket::builder()
+            .secure_transport(SecureTransport::Off) // the client's TLS runs end to end
+            .allow_half_open(false)
+            .connect(host.to_string(), port)
+            .map_err(|e| runtime_error(sess, &e.to_string()))?;
+        // connect() is lazy: wait for opened() under the timeout.
+        let left = deadline.saturating_sub(now_ms());
+        let fail = match race(sock.opened(), race(cancelled(job), sleep_ms(left))).await {
+            Either::Left(Ok(_)) => return Ok(sock),
+            Either::Left(Err(e)) => runtime_error(sess, &e.to_string()),
+            Either::Right(Either::Left(())) => Fail::Cancelled,
+            Either::Right(Either::Right(())) => Fail::Timeout,
+        };
+        close_socket(&mut sock).await;
+        Err(fail)
+    }
+
+    /// Opens the stream through the SOCKS5 proxy: connect, then handshake, under one timeout.
+    async fn open_via_proxy(sess: &Session, job: &Job, proxy: &socks5::ProxyConfig) -> Result<Socket, Fail> {
+        let deadline = now_ms() + CONNECT_TIMEOUT_MS;
+        let mut sock = open(sess, job, &proxy.host, proxy.port, deadline).await?;
+        let left = deadline.saturating_sub(now_ms());
+        let hs = socks5::handshake(&mut sock, proxy, &job.host, job.port);
+        let fail = match race(hs, race(cancelled(job), sleep_ms(left))).await {
+            Either::Left(Ok(())) => return Ok(sock),
+            Either::Left(Err(reason)) => Fail::Reason(reason),
+            Either::Right(Either::Left(())) => Fail::Cancelled,
+            Either::Right(Either::Right(())) => Fail::Timeout,
+        };
+        close_socket(&mut sock).await;
+        Err(fail)
+    }
+
+    /// Direct `connect()` first; a *rejected* attempt is retried once through `SOCKS5_URL`, and
+    /// later streams to that host in this session go straight to the proxy.
+    async fn open_stream(sess: &Session, job: &Job) -> Result<Socket, Fail> {
+        let proxy = sess.cfg.socks5.as_ref();
+        if let Some(proxy) = proxy {
+            if sess.proxied_hosts.borrow().contains(&job.host) {
+                // Already rejected directly: this stream's subrequest goes to the proxy.
+                sess.socks5_fallbacks.set(sess.socks5_fallbacks.get() + 1);
+                return open_via_proxy(sess, job, proxy).await;
+            }
+        }
+        let direct = open(sess, job, &job.host, job.port, now_ms() + CONNECT_TIMEOUT_MS).await;
+        let reason = match direct {
+            Err(Fail::Reason(r)) if socks5::should_fallback(r) => r,
+            other => return other,
+        };
+        let Some(proxy) = proxy else {
+            return Err(Fail::Reason(reason));
+        };
+        sess.proxied_hosts.borrow_mut().insert(job.host.clone());
+        if job.cancel.get() {
+            return Err(Fail::Cancelled);
+        }
+        // The proxy connection is a second subrequest; without budget, report the rejection.
+        if !sess.limits.reserve() {
+            return Err(Fail::Reason(reason));
+        }
+        sess.socks5_fallbacks.set(sess.socks5_fallbacks.get() + 1);
+        open_via_proxy(sess, job, proxy).await
+    }
+
     /// `_token` is held for the socket's whole lifetime and released on every return path.
     async fn run_job(sess: &Session, job: &Job, _token: Token) {
         let sid = job.sid;
-        let mut sock = match Socket::builder()
-            .secure_transport(SecureTransport::Off) // the client's TLS runs end to end
-            .allow_half_open(false)
-            .connect(job.host.to_string(), job.port)
-        {
+        let mut sock = match open_stream(sess, job).await {
             Ok(s) => s,
-            Err(e) => {
-                fail(sess, sid, &e.to_string());
-                return;
-            }
+            Err(Fail::Reason(r)) => return sess.close_stream(sid, r),
+            Err(Fail::Timeout) => return sess.close_stream(sid, REASON_TIMEOUT),
+            Err(Fail::Cancelled) => return,
         };
-
-        // connect() is lazy: wait for opened() under the timeout.
-        let opened = race(sock.opened(), race(cancelled(job), sleep_ms(CONNECT_TIMEOUT_MS))).await;
-        match opened {
-            Either::Left(Ok(_)) => {}
-            Either::Left(Err(e)) => {
-                fail(sess, sid, &e.to_string());
-                close_socket(&mut sock).await;
-                return;
-            }
-            Either::Right(Either::Left(())) => {
-                close_socket(&mut sock).await;
-                return;
-            }
-            Either::Right(Either::Right(())) => {
-                sess.close_stream(sid, REASON_TIMEOUT);
-                close_socket(&mut sock).await;
-                return;
-            }
-        }
 
         if !job.replay.is_empty() && sock.write_all(&job.replay).await.is_err() {
             sess.close_stream(sid, REASON_NETWORK_ERROR);
@@ -2176,13 +2482,6 @@ pub mod connect_head {
         }
         let mut sock = rd.unsplit(wr);
         close_socket(&mut sock).await;
-    }
-
-    fn fail(sess: &Session, sid: u32, msg: &str) {
-        if errors::is_subrequest_limit(msg) {
-            sess.limits.start_drain("subrequest budget exhausted");
-        }
-        sess.close_stream(sid, errors::map(msg));
     }
 }
 
@@ -2394,5 +2693,200 @@ mod tests {
         let d = super::Config::default();
         assert_eq!((d.fetch_heads, d.connect_heads, d.buffer_packets, d.subrequest_soft), (4, 2, 128, 47));
         assert_eq!(d.path_prefix, "/");
+        assert!(d.socks5.is_none() && d.config_error.is_none());
+    }
+
+    mod socks5_tests {
+        use super::super::consts::*;
+        use super::super::socks5::*;
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+        fn cfg(url: &str) -> ProxyConfig {
+            parse_url(url).expect("valid url")
+        }
+
+        #[test]
+        fn url_parsing() {
+            let c = cfg("socks5h://user:p%40ss@proxy.example.com:1085");
+            assert_eq!((c.host.as_str(), c.port), ("proxy.example.com", 1085));
+            assert_eq!(c.auth, Some((b"user".to_vec(), b"p@ss".to_vec())));
+            // Unencoded '@' and '/' in the password: the host follows the last '@'.
+            let c = cfg("socks5h://u:a@b/c@10.0.0.1");
+            assert_eq!(c.auth, Some((b"u".to_vec(), b"a@b/c".to_vec())));
+            assert_eq!((c.host.as_str(), c.port), ("10.0.0.1", DEFAULT_PORT));
+            let c = cfg("SOCKS5://proxy:9050/");
+            assert_eq!((c.host.as_str(), c.port, c.auth), ("proxy", 9050, None));
+            let c = cfg("socks5h://[2001:db8::1]:1081");
+            assert_eq!((c.host.as_str(), c.port), ("2001:db8::1", 1081));
+            assert_eq!(cfg("socks5h://[2001:db8::1]").port, DEFAULT_PORT);
+            assert_eq!(cfg("socks5h://user@h").auth, Some((b"user".to_vec(), Vec::new())));
+
+            for bad in [
+                "http://proxy:1080",
+                "proxy:1080",
+                "socks5h://",
+                "socks5h://:1080",
+                "socks5h://proxy:0",
+                "socks5h://proxy:99999",
+                "socks5h://proxy:x",
+                "socks5h://proxy/path",
+                "socks5h://proxy?q",
+                "socks5h://[::1",
+                "socks5h://[nope]:1080",
+                "socks5h://:pass@proxy",
+                "socks5h://u:%zz@proxy",
+                "socks5h://pro xy",
+            ] {
+                assert!(parse_url(bad).is_err(), "{bad} should be rejected");
+            }
+            let long = format!("socks5h://{}:p@proxy", "u".repeat(256));
+            assert!(parse_url(&long).is_err());
+        }
+
+        #[test]
+        fn debug_redacts_credentials() {
+            let c = cfg("socks5h://alice:hunter2@proxy:1080");
+            let s = format!("{c:?}");
+            assert!(!s.contains("hunter2") && !s.contains("alice"), "{s}");
+            let conf = super::super::Config::from_vars(|k| {
+                (k == "SOCKS5_URL").then(|| "socks5h://alice:hunter2@proxy:1080".into())
+            });
+            assert!(!format!("{conf:?}").contains("hunter2"));
+            assert!(conf.socks5.is_some() && conf.config_error.is_none());
+        }
+
+        #[test]
+        fn config_from_env() {
+            let get = |v: &'static str| move |k: &str| (k == "SOCKS5_URL").then(|| v.to_string());
+            let c = super::super::Config::from_vars(get("  "));
+            assert!(c.socks5.is_none() && c.config_error.is_none());
+            let c = super::super::Config::from_vars(get("https://proxy"));
+            assert!(c.socks5.is_none() && c.config_error.is_some());
+            let c = super::super::Config::from_vars(get(" socks5h://proxy:1080 "));
+            assert_eq!(c.socks5.map(|p| p.port), Some(1080));
+        }
+
+        #[test]
+        fn request_encoding() {
+            assert_eq!(greeting(false), [5, 1, 0]);
+            assert_eq!(greeting(true), [5, 1, 2]);
+            assert_eq!(auth_request(b"ab", b"xyz"), b"\x01\x02ab\x03xyz".to_vec());
+            assert_eq!(
+                connect_request("example.com", 443).unwrap(),
+                [&[5, 1, 0, 3, 11][..], b"example.com", &[1, 0xbb]].concat()
+            );
+            assert_eq!(connect_request("1.2.3.4", 80).unwrap(), vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80]);
+            let v6 = connect_request("2001:db8::1", 8080).unwrap();
+            assert_eq!(&v6[..4], &[5, 1, 0, 4]);
+            assert_eq!(&v6[4..20], &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            assert_eq!(&v6[20..], &[0x1f, 0x90]);
+            assert_eq!(connect_request("1::2::3", 80), Err(REASON_INVALID));
+        }
+
+        #[test]
+        fn reply_and_fallback_mapping() {
+            assert_eq!(reply_reason(0x01), REASON_NETWORK_ERROR);
+            assert_eq!(reply_reason(0x02), REASON_BLOCKED);
+            assert_eq!(reply_reason(0x03), REASON_UNREACHABLE);
+            assert_eq!(reply_reason(0x04), REASON_UNREACHABLE);
+            assert_eq!(reply_reason(0x05), REASON_REFUSED);
+            assert_eq!(reply_reason(0x06), REASON_TIMEOUT);
+            assert_eq!(reply_reason(0x07), REASON_NETWORK_ERROR);
+            assert!(should_fallback(REASON_BLOCKED) && should_fallback(REASON_REFUSED));
+            for r in [REASON_TIMEOUT, REASON_UNREACHABLE, REASON_THROTTLED, REASON_NETWORK_ERROR] {
+                assert!(!should_fallback(r));
+            }
+            // What connect() reports for Cloudflare's own ranges must trigger the fallback.
+            let msg = "proxy request failed, cannot connect to the specified address";
+            assert!(should_fallback(super::super::errors::map(msg)));
+        }
+
+        async fn expect(peer: &mut DuplexStream, want: &[u8]) {
+            let mut got = vec![0u8; want.len()];
+            peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, want);
+        }
+
+        #[tokio::test]
+        async fn handshake_with_auth_keeps_payload_unread() {
+            let c = cfg("socks5h://u:pw@proxy");
+            let (mut ours, mut peer) = duplex(4096);
+            let server = async {
+                expect(&mut peer, &[5, 1, 2]).await;
+                peer.write_all(&[5, 2]).await.unwrap();
+                expect(&mut peer, b"\x01\x01u\x02pw").await;
+                peer.write_all(&[1, 0]).await.unwrap();
+                expect(&mut peer, &connect_request("example.com", 443).unwrap()).await;
+                // Domain-typed BND.ADDR, then the destination's first bytes in the same write.
+                peer.write_all(b"\x05\x00\x00\x03\x04host\x01\xbbHELLO").await.unwrap();
+            };
+            let (r, ()) = tokio::join!(handshake(&mut ours, &c, "example.com", 443), server);
+            assert_eq!(r, Ok(()));
+            let mut rest = [0u8; 5];
+            ours.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"HELLO");
+        }
+
+        #[tokio::test]
+        async fn handshake_without_auth_ipv4_reply() {
+            let c = cfg("socks5h://proxy");
+            let (mut ours, mut peer) = duplex(4096);
+            let server = async {
+                expect(&mut peer, &[5, 1, 0]).await;
+                peer.write_all(&[5, 0]).await.unwrap();
+                expect(&mut peer, &connect_request("1.2.3.4", 4242).unwrap()).await;
+                peer.write_all(&[5, 0, 0, 1, 9, 9, 9, 9, 0, 1]).await.unwrap();
+            };
+            let (r, ()) = tokio::join!(handshake(&mut ours, &c, "1.2.3.4", 4242), server);
+            assert_eq!(r, Ok(()));
+        }
+
+        #[tokio::test]
+        async fn handshake_auth_rejected() {
+            let c = cfg("socks5h://u:wrong@proxy");
+            let (mut ours, mut peer) = duplex(4096);
+            let server = async {
+                expect(&mut peer, &[5, 1, 2]).await;
+                peer.write_all(&[5, 2]).await.unwrap();
+                expect(&mut peer, b"\x01\x01u\x05wrong").await;
+                peer.write_all(&[1, 1]).await.unwrap();
+            };
+            let (r, ()) = tokio::join!(handshake(&mut ours, &c, "example.com", 443), server);
+            assert_eq!(r, Err(REASON_NETWORK_ERROR));
+        }
+
+        #[tokio::test]
+        async fn handshake_no_acceptable_method() {
+            let c = cfg("socks5h://proxy");
+            let (mut ours, mut peer) = duplex(4096);
+            let server = async {
+                expect(&mut peer, &[5, 1, 0]).await;
+                peer.write_all(&[5, 0xff]).await.unwrap();
+            };
+            let (r, ()) = tokio::join!(handshake(&mut ours, &c, "example.com", 443), server);
+            assert_eq!(r, Err(REASON_NETWORK_ERROR));
+        }
+
+        #[tokio::test]
+        async fn handshake_connection_refused_reply() {
+            let c = cfg("socks5h://proxy");
+            let (mut ours, mut peer) = duplex(4096);
+            let server = async {
+                expect(&mut peer, &[5, 1, 0]).await;
+                peer.write_all(&[5, 0]).await.unwrap();
+                expect(&mut peer, &connect_request("example.com", 443).unwrap()).await;
+                peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            };
+            let (r, ()) = tokio::join!(handshake(&mut ours, &c, "example.com", 443), server);
+            assert_eq!(r, Err(REASON_REFUSED));
+        }
+
+        #[tokio::test]
+        async fn handshake_proxy_hangs_up() {
+            let c = cfg("socks5h://proxy");
+            let (mut ours, peer) = duplex(4096);
+            drop(peer);
+            assert_eq!(handshake(&mut ours, &c, "example.com", 443).await, Err(REASON_NETWORK_ERROR));
+        }
     }
 }

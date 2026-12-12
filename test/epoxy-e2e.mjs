@@ -89,6 +89,12 @@ await R.test("HTTPS 10 MB download via passthrough (proof.ovh.net)", async () =>
 }, { skip: QUICK });
 
 await R.test("HTTPS to a Cloudflare-fronted host (www.cloudflare.com)", async () => {
+  if (process.env.WISP_SOCKS5) {
+    // The Worker has SOCKS5_URL set: the rejected direct connect is retried through the proxy.
+    const r = await request("https://www.cloudflare.com/", { ms: 25000 });
+    eq(r.status, 200, "status via SOCKS5 fallback");
+    return `status ${r.status} via SOCKS5 fallback`;
+  }
   try {
     const r = await request("https://www.cloudflare.com/", { ms: 25000 });
     if (MODE === "prod") throw new Error("expected failure in production, got " + r.status);
