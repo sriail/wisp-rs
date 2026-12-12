@@ -94,6 +94,30 @@ await R.test("rejected direct connect falls back through SOCKS5 (auth, hostname 
   return `${payload.length} bytes echoed via proxy`;
 });
 
+await R.test("after a rejection, later streams to that host skip the direct attempt", async () => {
+  // A local server that a direct connect() to REJECT_HOST would reach. If the session still tried
+  // direct first, this stream would land here instead of at the proxy.
+  const direct = net.createServer((c) => c.end("DIRECT\n"));
+  await new Promise((r) => direct.listen(0, "127.0.0.1", r));
+  const openPort = direct.address().port;
+  st.echoHosts.add(REJECT_HOST);
+  const before = st.log.length;
+  try {
+    const s = await WispSession.open(URL_);
+    s.connect(1, REJECT_HOST, await closedPort()); // rejected directly -> proxy, host remembered
+    await s.send(1, "one\n");
+    eq((await readBytes(s, 1, 4)).toString(), "one\n", "first stream echo via proxy");
+    s.connect(3, REJECT_HOST, openPort); // would connect directly, but goes to the proxy now
+    await s.send(3, "two\n");
+    eq((await readBytes(s, 3, 4)).toString(), "two\n", "second stream echo via proxy");
+    s.end();
+    eq(st.log.length - before, 2, "proxy CONNECTs");
+    eq(st.log[before + 1].port, openPort, "second CONNECT port");
+  } finally {
+    direct.close();
+  }
+});
+
 await R.test("proxy login rejected -> CLOSE 0x03", async () => {
   const port = await closedPort();
   st.rejectAuth = true;

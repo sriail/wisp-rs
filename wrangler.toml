@@ -20,7 +20,8 @@ CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with t
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
 # SOCKS5_URL (optional): socks5h://USER:PASSWORD@HOST:PORT, used only when a direct connect() is
-# rejected. It holds credentials: set it with `wrangler secret put SOCKS5_URL`, never here.
+# rejected. It holds credentials: set it with `wrangler secret put SOCKS5_URL`, never here. Previews
+# don't inherit it: also run `wrangler preview base-config secret put SOCKS5_URL`.
 
 [previews.vars]
 FETCH_HEADS = "4"             # 1-4

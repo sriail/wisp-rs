@@ -107,6 +107,20 @@ streams. It is never the first choice:
    blocks are never retried, and private/loopback destinations never reach the proxy.
 3. The proxy connection is one more subrequest. If the session's budget is gone, the stream closes
    with the original reason.
+4. The session remembers each rejected host. Later streams to it go straight to the proxy, so a
+   Cloudflare-fronted site costs one subrequest per stream instead of two.
+
+Setting it:
+
+```sh
+npx --prefix test wrangler secret put SOCKS5_URL      # production
+# Workers Previews (PR / branch preview URLs) do NOT inherit production secrets or vars:
+npx --prefix test wrangler preview base-config secret put SOCKS5_URL   # every preview
+npx --prefix test wrangler preview secret put SOCKS5_URL --name <branch> # one preview
+```
+
+Without it, a preview behaves exactly as if no proxy existed: Cloudflare-fronted HTTPS closes with
+`0x48`.
 
 Details:
 

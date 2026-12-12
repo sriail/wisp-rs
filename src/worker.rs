@@ -812,7 +812,7 @@ pub mod session {
     use futures_util::future::Either;
     use futures_util::StreamExt;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::rc::Rc;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -873,8 +873,12 @@ pub mod session {
         pub pool: Pool,
         /// Wakes the main loop to end the session (drain finished or socket failed).
         pub end: Notify,
-        /// Raw streams retried through `SOCKS5_URL` after a rejected direct `connect()`.
+        /// Raw streams opened through `SOCKS5_URL` (after a rejection, or straight away for a
+        /// host already rejected in this session).
         pub socks5_fallbacks: Cell<u32>,
+        /// Hosts whose direct `connect()` was rejected in this session. Later streams to them go
+        /// straight to the proxy instead of spending a subrequest on a doomed direct attempt.
+        pub proxied_hosts: RefCell<HashSet<Rc<str>>>,
     }
 
     pub async fn run_session(ws: WebSocket, cfg: super::Config) {
@@ -891,6 +895,7 @@ pub mod session {
             pool: Pool::new(),
             end: Notify::default(),
             socks5_fallbacks: Cell::new(0),
+            proxied_hosts: RefCell::new(HashSet::new()),
         });
 
         // 1. The only unsolicited CONTINUE: stream 0 announces Wisp v1 and the per-stream buffer.
@@ -2373,16 +2378,26 @@ pub mod connect_head {
         Err(fail)
     }
 
-    /// Direct `connect()` first; a *rejected* attempt is retried once through `SOCKS5_URL`.
+    /// Direct `connect()` first; a *rejected* attempt is retried once through `SOCKS5_URL`, and
+    /// later streams to that host in this session go straight to the proxy.
     async fn open_stream(sess: &Session, job: &Job) -> Result<Socket, Fail> {
+        let proxy = sess.cfg.socks5.as_ref();
+        if let Some(proxy) = proxy {
+            if sess.proxied_hosts.borrow().contains(&job.host) {
+                // Already rejected directly: this stream's subrequest goes to the proxy.
+                sess.socks5_fallbacks.set(sess.socks5_fallbacks.get() + 1);
+                return open_via_proxy(sess, job, proxy).await;
+            }
+        }
         let direct = open(sess, job, &job.host, job.port, now_ms() + CONNECT_TIMEOUT_MS).await;
         let reason = match direct {
             Err(Fail::Reason(r)) if socks5::should_fallback(r) => r,
             other => return other,
         };
-        let Some(proxy) = sess.cfg.socks5.as_ref() else {
+        let Some(proxy) = proxy else {
             return Err(Fail::Reason(reason));
         };
+        sess.proxied_hosts.borrow_mut().insert(job.host.clone());
         if job.cancel.get() {
             return Err(Fail::Cancelled);
         }
